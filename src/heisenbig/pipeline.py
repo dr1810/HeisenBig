@@ -4,6 +4,12 @@
     python -m heisenbig.pipeline --quick    # 4 nuclides, small N → data/processed/quick/
     python -m heisenbig.pipeline --hdfs     # Parquet datasets on HDFS, small artifacts local
     python -m heisenbig.pipeline --compressor ae   # + masked autoencoder (Ray sweep over k)
+    python -m heisenbig.pipeline --source point    # POINT2025 293.6 K (resonances) → data/processed/point2025-293.6K/
+    python -m heisenbig.pipeline --source point --temperature 600K
+
+Sources: ``endf`` = evaluated ENDF/B-VIII.1 MF=3 (0 K, no resonances in the RRR),
+grid N=2000, point sampling. ``point`` = NNDC POINT2025 (scripts/download_point2025.sh),
+grid N=20000, bin-averaged (see heisenbig.grid).
 
 Outputs (under --out):
     xs_long/               Parquet, long schema, partitioned by nuclide   (stage 1)
@@ -38,7 +44,8 @@ QUICK_NUCLIDES = ["U235", "U238", "H1", "O16", "Pu239", "Fe56", "Zr90", "B10"]
 def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: int = 2000,
         k: int | None = None, hdfs: bool = False, hdfs_root: str = "/heisenbig",
         uq_cfg: uq.UQConfig | None = None, compressor: str = "pca",
-        ae_cfg: autoencoder.AEConfig | None = None, ae_ks=(8, 16, 32, 64)) -> dict:
+        ae_cfg: autoencoder.AEConfig | None = None, ae_ks=(8, 16, 32, 64),
+        grid_mode: str = "point") -> dict:
     out_dir = Path(out)
     out_dir.mkdir(parents=True, exist_ok=True)
     # Parquet datasets go to HDFS with --hdfs; JSON/model artifacts always stay local.
@@ -47,7 +54,7 @@ def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: in
 
     spark = get_spark("heisenbig-thin-e2e", hdfs=hdfs)
     spark.sparkContext.setLogLevel("ERROR")
-    summary: dict = {"out": str(out_dir), "hdfs": hdfs, "uris": uri, "stages": {}}
+    summary: dict = {"out": str(out_dir), "raw_dir": str(raw_dir), "hdfs": hdfs, "uris": uri, "stages": {}}
     t_all = time.perf_counter()
 
     # Stage 1 -------------------------------------------------------------
@@ -57,7 +64,7 @@ def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: in
 
     # Stage 2 -------------------------------------------------------------
     t = time.perf_counter()
-    g = grid.Grid(n=n_grid)
+    g = grid.Grid(n=n_grid, mode=grid_mode)
     s2 = grid.resample_long(spark, uri["xs_long"], uri["xs_wide"], g, out_dir / "xs_wide_grid.json")
     meta, X = grid.load_wide(spark, uri["xs_wide"])
     model = compress.PCACompressor(k=max(compress.K_CANDIDATES), k_max=max(compress.K_CANDIDATES)).fit(X)
@@ -127,10 +134,15 @@ def _fit_autoencoder(meta, X, out_dir: Path, cfg, ks, k_forced, reactor_nuclides
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--raw-dir", default="data/raw/endf-b8.1/neutrons")
-    ap.add_argument("--out", default=None, help="default: data/processed (quick: data/processed/quick)")
+    ap.add_argument("--source", choices=["endf", "point"], default="endf",
+                    help="endf: evaluated MF=3 (default); point: POINT2025 with reconstructed resonances")
+    ap.add_argument("--temperature", default="293.6K", help="POINT2025 temperature dir (--source point)")
+    ap.add_argument("--raw-dir", default=None,
+                    help="default: data/raw/endf-b8.1/neutrons, or data/raw/point2025/<T> for --source point")
+    ap.add_argument("--out", default=None,
+                    help="default: data/processed (point: data/processed/point2025-<T>); --quick adds /quick")
     ap.add_argument("--quick", action="store_true",
-                    help=f"only {QUICK_NUCLIDES}, N_grid=500, 400 samples")
+                    help=f"only {QUICK_NUCLIDES}, N_grid=500 (point: 2000), 400 samples")
     ap.add_argument("--nuclides", nargs="*", help="limit stage 1 to these nuclides")
     ap.add_argument("--n-grid", type=int, default=None)
     ap.add_argument("--n-samples", type=int, default=None)
@@ -144,13 +156,19 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         datefmt="%H:%M:%S")
     nuclides = a.nuclides or (QUICK_NUCLIDES if a.quick else None)
-    out = a.out or ("data/processed/quick" if a.quick else "data/processed")
-    n_grid = a.n_grid or (500 if a.quick else 2000)
+    point = a.source == "point"
+    temp = a.temperature.removesuffix("K") + "K"
+    raw_dir = a.raw_dir or (f"data/raw/point2025/{temp}" if point else "data/raw/endf-b8.1/neutrons")
+    base_out = f"data/processed/point2025-{temp}" if point else "data/processed"
+    out = a.out or (f"{base_out}/quick" if a.quick else base_out)
+    n_grid = a.n_grid or {(False, True): 500, (False, False): 2000,
+                          (True, True): 2000, (True, False): 20000}[(point, a.quick)]
     n_samples = a.n_samples or (400 if a.quick else 2000)
     ae_cfg = autoencoder.AEConfig(epochs=a.ae_epochs or (40 if a.quick else 150))
     ae_ks = a.ae_ks or ([4, 8] if a.quick else [8, 16, 32, 64])
-    summary = run(a.raw_dir, out, nuclides, n_grid, n_samples, a.k, a.hdfs,
-                  compressor=a.compressor, ae_cfg=ae_cfg, ae_ks=ae_ks)
+    summary = run(raw_dir, out, nuclides, n_grid, n_samples, a.k, a.hdfs,
+                  compressor=a.compressor, ae_cfg=ae_cfg, ae_ks=ae_ks,
+                  grid_mode="average" if point else "point")
     print(json.dumps(summary, indent=1))
 
 

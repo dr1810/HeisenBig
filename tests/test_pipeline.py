@@ -14,6 +14,7 @@ from heisenbig import compress, etl, grid, uq
 
 DATA = Path(os.environ.get("HEISENBIG_DATA", "data"))
 RAW = DATA / "raw/endf-b8.1/neutrons"
+POINT = DATA / "raw/point2025/293.6K"
 
 
 # --- stage 1/2: interpolation-preserving storage and resampling --------------
@@ -46,11 +47,42 @@ def test_nuclide_name():
     assert etl.nuclide_name("n-006_C_000.endf") == "C0"
 
 
+def test_point2025_names_and_source():
+    assert etl.nuclide_name("ZA092235") == "U235"
+    assert etl.nuclide_name("/x/293.6K/ZA095242.m1") == "Am242_m1"
+    assert etl.nuclide_name("ZA001001") == "H1"
+    assert etl.file_source("ZA092235") == "point" and etl.file_source("n-092_U_235.endf") == "endf"
+    with pytest.raises(ValueError):
+        etl.file_source("README")
+
+
 def test_grid_save_load(tmp_path):
-    g = grid.Grid(n=50)
-    g.save(tmp_path / "g.json")
-    assert grid.Grid.load(tmp_path / "g.json") == g
+    for g in (grid.Grid(n=50), grid.Grid(n=50, mode="average")):
+        g.save(tmp_path / "g.json")
+        assert grid.Grid.load(tmp_path / "g.json") == g
     assert len(json.loads((tmp_path / "g.json").read_text())["energies"]) == 50
+    e, ed = grid.Grid(n=50).energies, grid.Grid(n=50).edges
+    assert len(ed) == 51 and np.all((ed[:-1] <= e) & (e <= ed[1:]))
+
+
+def test_resample_average_is_exact_for_linlin():
+    # lin-lin with a discontinuity at x=2 (3 → 0); bins partly outside [1, 7]
+    tab = endf.Tabulated1D([1, 2, 2, 4, 7], [1, 3, 0, 5, 2], breakpoints=[5], interpolation=[2])
+    edges = np.array([0.5, 1.5, 2, 3.3, 6.9, 8])
+    fine = np.linspace(0.5, 8, 1_500_001)
+    vals = grid.resample(tab, fine)
+    brute = [vals[(fine >= a) & (fine <= b)].mean() for a, b in zip(edges[:-1], edges[1:])]
+    np.testing.assert_allclose(grid.resample_average(tab, edges), brute, rtol=1e-4)
+    # bin average of a narrow peak keeps its integral; point sampling between points misses it
+    peak = endf.Tabulated1D([1, 4.99, 5, 5.01, 9], [0, 0, 100, 0, 0], breakpoints=[5], interpolation=[2])
+    assert grid.resample_average(peak, np.array([1, 3, 7, 9])) == pytest.approx([0, 0.25, 0])
+    assert grid.resample(peak, np.array([2, 5.5, 8])).max() == 0
+
+
+def test_resample_average_falls_back_for_non_linlin():
+    tab = endf.Tabulated1D([1, 10, 100], [1, 2, 3], breakpoints=[3], interpolation=[5])
+    edges = np.array([1, 10, 100])
+    np.testing.assert_allclose(grid.resample_average(tab, edges), grid.resample(tab, np.sqrt(edges[:-1] * edges[1:])))
 
 
 # --- stage 2: compressor ------------------------------------------------------
@@ -114,6 +146,31 @@ def test_mc_batches_are_reproducible():
         assert a == b and len(a) == 5 and a[0][1] == 5
         assert len(uq.run_batch(2, ctx, method)) == 2              # last, partial batch
         assert all(0.9 < r[2] / 1.6 < 1.1 for r in a)               # nominal k = 2.4·2/3 = 1.6
+
+
+def test_full_mc_on_coarse_noise_grid():
+    """N > full_corr_n: noise is drawn on a coarse grid and interpolated."""
+    e = grid.Grid(n=300).energies
+    le = np.log10(e)
+    L, (i0, t) = uq.coarse_noise_plan(le, 40, 0.5)
+    assert L.shape == (40, 40) and i0.max() <= 38 and np.all((t >= 0) & (t <= 1 + 1e-12))
+    eps = np.random.default_rng(0).standard_normal((4000, 40)) @ L.T
+    fine = eps[:, i0] * (1 - t) + eps[:, i0 + 1] * t
+    assert fine.std(0).mean() == pytest.approx(1.0, abs=0.05)     # unit variance survives interpolation
+    xs = np.vstack([np.full(300, 2.0), np.full(300, 1.0)])
+    model = compress.PCACompressor(k=2, k_max=2).fit(np.vstack([xs, 1.5 * xs, 0.7 * xs]))
+    ctx = _toy_mc_ctx(model, xs, e) | {"L": L, "interp": (i0, t)}
+    a = uq.run_batch(0, ctx, "full")
+    assert a == uq.run_batch(0, ctx, "full") and len(a) == 5
+    assert all(0.9 < r[2] / 1.6 < 1.1 for r in a)
+
+
+@pytest.mark.skipif(not (POINT / "ZA079197").exists(), reason="run scripts/download_point2025.sh first")
+def test_read_material_skips_unparseable_mf2():
+    # endf 0.1.12 cannot parse this file's MF=2 (unresolved region); MF=1/3 are what we need
+    mat = etl.read_material(POINT / "ZA079197")
+    assert (3, 102) in mat.section_data and not any(mf == 2 for mf, _ in mat.sections)
+    assert mat.section_data[1, 451]["TEMP"] == pytest.approx(293.6)
 
 
 def test_latent_scale_calibration_hits_target():
@@ -227,3 +284,26 @@ def test_quick_end_to_end(tmp_path, compressor):
     methods = {"latent_pca", "full"} | ({"latent_ae"} if compressor == "ae" else set())
     assert set(mc) == methods
     assert all(np.isfinite(mc[m]["std"]) and mc[m]["std"] > 0 for m in methods)
+
+
+@pytest.mark.skipif(not (POINT / "ZA092235").exists(), reason="run scripts/download_point2025.sh first")
+def test_point2025_end_to_end(tmp_path):
+    from pyspark.sql import functions as F
+
+    from heisenbig import pipeline
+    from heisenbig.spark import get_spark
+
+    out = tmp_path / "out"
+    s = pipeline.run(str(POINT), str(out), nuclides=["U235", "U238", "H1", "O16"], n_grid=300,
+                     n_samples=40, uq_cfg=uq.UQConfig(n_samples=40, batch_size=20, full_corr_n=100),
+                     grid_mode="average")
+    assert s["stages"]["1_etl"]["failed"] == 0
+    assert s["stages"]["2_grid_compress"]["mode"] == "average"
+    long_df = get_spark().read.parquet(str(out / "xs_long"))
+    meta = long_df.agg(F.collect_set("source"), F.collect_set("temperature_k"), F.max("interp_law")).first()
+    assert list(meta[0]) == ["point"] and list(meta[1]) == [293.6] and meta[2] == 2
+    # dense data: far more points than MF=3 (U-238 capture alone has ~2e5)
+    assert s["stages"]["1_etl"]["rows"] > 500_000
+    # resonances present → thermal fission → k_inf near 1, not the ~0.66 of MF=3
+    assert 0.9 < s["stages"]["3_uq"]["k_inf_original"] < 1.2
+    assert all(np.isfinite(v["std"]) and v["std"] > 0 for v in s["stages"]["3_uq"]["mc"].values())

@@ -12,6 +12,7 @@ Requirements: Docker Desktop (or Docker Engine + Compose v2). The setup works na
 ```bash
 # 1. Data (not in git)
 bash scripts/download_endf.sh          # ENDF/B-VIII.1 neutron sublibrary: 558 files, ~1.3 GB unpacked
+bash scripts/download_point2025.sh     # optional: POINT2025 293.6 K, resonances reconstructed (243 MB; 0.7 GB unpacked)
 bash scripts/download_ace_sample.sh    # optional: 80198.710nc ACE sample (streams a 3.5 GB archive)
 
 # 2. Environment
@@ -54,11 +55,14 @@ bash scripts/run_thin_e2e.sh --quick                  # 8 nuclides, N=500, 400 s
 bash scripts/run_thin_e2e.sh                          # all 558 files, N=2000, 2000 samples → data/processed/  (~1.5 min)
 bash scripts/run_thin_e2e.sh --compressor ae          # + autoencoder sweep k ∈ {8,16,32,64}, 150 epochs  (~7 min)
 bash scripts/run_thin_e2e.sh --quick --compressor ae  # AE plumbing check: k ∈ {4,8}, 40 epochs  (~50 s)
-bash scripts/run_thin_e2e.sh --help    # --nuclides, --n-grid, --n-samples, --k, --hdfs, --out, --ae-epochs, --ae-ks
+bash scripts/run_thin_e2e.sh --source point          # POINT2025 293.6 K, N=20000 bin-averaged → data/processed/point2025-293.6K/  (~2.5 min)
+bash scripts/run_thin_e2e.sh --source point --quick  # 8 nuclides, N=2000  (~30 s)
+bash scripts/run_thin_e2e.sh --help    # --source, --temperature, --nuclides, --n-grid, --n-samples, --k, --hdfs, --out, --ae-epochs, --ae-ks
 
 docker compose exec dev pytest -q tests/test_pipeline.py
 docker compose exec -w /workspace/notebooks dev \
   jupyter nbconvert --to notebook --execute --inplace 01_thin_e2e.ipynb
+# the notebook reads data/processed/ by default; HEISENBIG_RUN=point2025-293.6K (or quick) picks another run
 ```
 
 The script runs inside the dev container; it calls `docker compose exec` for you when started on the host.
@@ -78,7 +82,23 @@ The AE plateaus at a median of about 0.21 for every k ∈ {8…64}, so the selec
 
 **Better reconstruction does not yet mean a smaller k∞ bias.** The nominal k∞ is 0.664 from the original curves, 0.702 from PCA and 0.603 from the AE. The AE underestimates the flux-weighted U-238 fission and capture (−18 % / −10 %). PCA's smaller bias comes partly from its errors cancelling. Weighting the AE loss by flux importance is a natural next step.
 
+### Dense data: POINT2025 (`--source point`)
+
+NNDC's POINT2025 is the same ENDF/B-VIII.1 evaluation with the resonances reconstructed into pointwise σ(E) and Doppler-broadened (here 293.6 K). Stage 1 reads it unchanged: same Spark job, same long schema, with `source='point'` and the real temperature. Stage 2 bin-averages each curve onto the grid instead of point-sampling it, which would alias the narrow resonances.
+
+| Full run, 558 materials | ENDF MF=3 (`--source endf`) | POINT2025 293.6 K (`--source point`) |
+|---|---|---|
+| long rows (stage 1) | 0.54 M | **21.0 M** |
+| wide matrix | 1758 × 2000 | 1758 × 20000 |
+| U-235 fission below 2.24 keV | exactly 0 | resonances, 1/v thermal |
+| nominal k∞ (original curves) | 0.664 | **1.005** |
+| k∞ from PCA k=64 reconstruction | 0.702 | 1.538 |
+| MC std of k∞ (full space / latent PCA) | 0.0040 / 0.0043 | 0.0042 / 0.0046 |
+| wall clock | ~1.5 min | ~2.5 min |
+
+**PCA does not survive the resonances.** Its median curve error at k=64 is 0.24, but U-238 capture loses its resonances (rel. L2 0.89; flux-collapsed σc 6.94 → 1.94 b). That under-counts U-238 absorption and pushes k∞ from 1.005 to 1.54. Fixing this is the next stage-2 task. k∞ is an infinite-dilution proxy: it has no resonance self-shielding and uses an analytic flux.
+
 **Limitations of this version**
-- **Absolute k∞ is not physical yet.** ENDF MF=3 holds only a background in the resolved resonance region. U-235 fission and capture are exactly zero below 2.24 keV, so thermal fission is missing entirely. Dense pointwise data (POINT2025 or ACE) will replace MF=3 later.
+- **With `--source endf`, absolute k∞ is not physical.** ENDF MF=3 holds only a background in the resolved resonance region. U-235 fission and capture are exactly zero below 2.24 keV, so thermal fission is missing entirely. Use `--source point` for the resonances.
 - **ν̄** is read from ENDF MF=1/MT=452 for U-235 and U-238. The constants 2.43 and 2.8 are only used if that read fails; they are not used in the current runs.
 - **The flux spectrum is an analytic shape**, not a transport solution. Details and the decisions log are in [AGENTS.md](AGENTS.md) §8.
