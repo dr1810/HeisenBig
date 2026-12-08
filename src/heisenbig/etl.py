@@ -1,5 +1,13 @@
 """Stage 1 — ETL: ENDF-6 files → long-format Parquet (AGENTS.md §7 schema).
 
+Two inputs, both ENDF-6 text read with ``endf.Material``:
+
+* ``source='endf'``  — the evaluated library (``n-092_U_235.endf``), 0 K; in the
+  resolved resonance region MF=3 is only a background (resonances are MF=2 parameters).
+* ``source='point'`` — NNDC POINT2025 (``ZA092235``, ``ZA095242.m1``): resonances
+  reconstructed and Doppler-broadened, all lin-lin, one directory per temperature.
+  The temperature is read from MF=1/MT=451.
+
 Spark distributes the *file paths*; each worker parses its own file with the
 ``endf`` package and emits one record per (file, MT) curve with the points as
 arrays. Spark then explodes the arrays into one row per energy point. The driver
@@ -22,22 +30,52 @@ log = logging.getLogger(__name__)
 # MF=3 reactions kept by the thin pipeline.
 REACTIONS = {1: "total", 2: "elastic", 18: "fission", 102: "capture"}
 
-_FNAME = re.compile(r"^n-(\d{3})_([A-Za-z]+)_(\d{3})(m\d+)?\.endf$")
+_FNAME = re.compile(r"^n-(\d{3})_([A-Za-z]+)_(\d{3})(m\d+)?\.endf$")   # evaluated library
+_FNAME_POINT = re.compile(r"^ZA(\d{3})(\d{3})(?:\.(m\d+))?$")          # POINT2025
+
+
+def _symbol(z: int) -> str:
+    from endf.data import ATOMIC_SYMBOL
+
+    return ATOMIC_SYMBOL[z]
+
+
+def file_source(path: str | Path) -> str:
+    """'endf' or 'point', from the filename pattern."""
+    name = Path(path).name
+    if _FNAME.match(name):
+        return "endf"
+    if _FNAME_POINT.match(name):
+        return "point"
+    raise ValueError(f"unrecognised ENDF filename: {path}")
 
 
 def nuclide_name(path: str | Path) -> str:
     """GNDS-style name from an NNDC filename: n-092_U_235.endf → 'U235',
-    n-095_Am_242m1.endf → 'Am242_m1', n-006_C_000.endf → 'C0' (natural element)."""
-    m = _FNAME.match(Path(path).name)
-    if not m:
+    n-095_Am_242m1.endf → 'Am242_m1', n-006_C_000.endf → 'C0' (natural element).
+    POINT2025 names map to the same strings: ZA092235 → 'U235', ZA095242.m1 → 'Am242_m1'."""
+    name = Path(path).name
+    if m := _FNAME.match(name):
+        _, sym, a, meta = m.groups()
+    elif m := _FNAME_POINT.match(name):
+        z, a, meta = m.groups()
+        sym = _symbol(int(z))
+    else:
         raise ValueError(f"unrecognised ENDF filename: {path}")
-    _, sym, a, meta = m.groups()
     return f"{sym}{int(a)}" + (f"_{meta}" if meta else "")
 
 
 def list_endf_files(raw_dir: str | Path, nuclides: list[str] | None = None) -> list[str]:
-    """All *.endf files in ``raw_dir`` (sorted), optionally limited to ``nuclides``."""
-    files = sorted(str(p) for p in Path(raw_dir).glob("*.endf"))
+    """All recognised material files in ``raw_dir`` (``*.endf`` or POINT2025 ``ZA*``),
+    sorted, optionally limited to ``nuclides``."""
+    files = []
+    for p in Path(raw_dir).iterdir():
+        try:
+            file_source(p)
+        except ValueError:
+            continue
+        files.append(str(p))
+    files.sort()
     if nuclides:
         wanted = set(nuclides)
         files = [f for f in files if nuclide_name(f) in wanted]
@@ -82,17 +120,31 @@ def arrays_to_tab(x, y, law):
     return endf.Tabulated1D(x, np.asarray(y, dtype=float), nbt, ints)
 
 
-def parse_endf_file(path: str) -> list[tuple]:
-    """Worker-side: parse one file → [('ok', record) | ('err', path, message)]."""
+def read_material(path: str | Path, skip_mf=(2,)):
+    """``endf.Material`` without the files in ``skip_mf``.
+
+    MF=2 (resonance parameters) is never used here, and endf 0.1.12 fails on the
+    unresolved-region MF=2 records of 53 POINT2025 materials (float-formatted
+    integer fields). Dropping those lines (MF in columns 71-72) avoids the parse."""
+    import io
     import warnings
 
-    try:
-        import endf
+    import endf
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # "MF=31 ... ignored" noise
-            mat = endf.Material(path)
+    skip = {f"{mf:2d}" for mf in skip_mf}
+    with open(path) as fh:
+        text = "".join(line for line in fh if line[70:72] not in skip)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # "MF=31 ... ignored" noise
+        return endf.Material(io.StringIO(text))
+
+
+def parse_endf_file(path: str) -> list[tuple]:
+    """Worker-side: parse one file → [('ok', record) | ('err', path, message)]."""
+    try:
+        mat = read_material(path)
         name = nuclide_name(path)
+        temperature = float(mat.section_data.get((1, 451), {}).get("TEMP", 0.0))
         out = []
         for mt, reaction in REACTIONS.items():
             sec = mat.section_data.get((3, mt))
@@ -101,7 +153,7 @@ def parse_endf_file(path: str) -> list[tuple]:
             x, y, law = tab_to_arrays(sec["sigma"])
             out.append(("ok", {
                 "za": int(sec["ZA"]), "nuclide": name, "mat": int(mat.MAT), "mt": mt,
-                "reaction": reaction, "temperature_k": 0.0,
+                "reaction": reaction, "temperature_k": temperature, "source": file_source(path),
                 "energy_ev": x.tolist(), "xs_barn": y.tolist(), "interp_law": law.tolist(),
             }))
         if not out:
@@ -132,6 +184,7 @@ def run_etl(spark, raw_dir: str | Path, out_uri: str, nuclides: list[str] | None
         T.StructField("za", T.IntegerType()), T.StructField("nuclide", T.StringType()),
         T.StructField("mat", T.IntegerType()), T.StructField("mt", T.IntegerType()),
         T.StructField("reaction", T.StringType()), T.StructField("temperature_k", T.DoubleType()),
+        T.StructField("source", T.StringType()),
         T.StructField("energy_ev", T.ArrayType(T.DoubleType())),
         T.StructField("xs_barn", T.ArrayType(T.DoubleType())),
         T.StructField("interp_law", T.ArrayType(T.IntegerType())),
@@ -140,14 +193,14 @@ def run_etl(spark, raw_dir: str | Path, out_uri: str, nuclides: list[str] | None
 
     long_df = (
         curves.select(
-            "za", "nuclide", "mat", "mt", "reaction", "temperature_k",
+            "za", "nuclide", "mat", "mt", "reaction", "temperature_k", "source",
             F.posexplode(F.arrays_zip("energy_ev", "xs_barn", "interp_law")).alias("idx", "p"),
         )
         .select(
             "za", "nuclide", "mat", "mt", "reaction", "temperature_k",
             F.col("p.energy_ev").alias("energy_ev"), F.col("p.xs_barn").alias("xs_barn"),
             F.col("p.interp_law").alias("interp_law"),
-            F.lit("endf").alias("source"),
+            "source",
             # point order within a curve; needed because ENDF repeats energies at
             # discontinuities, so sorting by energy alone is ambiguous.
             F.col("idx").cast("int").alias("idx"),
@@ -174,7 +227,8 @@ def main(argv=None):
     from heisenbig.spark import get_spark
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--raw-dir", default="data/raw/endf-b8.1/neutrons")
+    ap.add_argument("--raw-dir", default="data/raw/endf-b8.1/neutrons",
+                    help="evaluated library, or a POINT2025 temperature dir (data/raw/point2025/293.6K)")
     ap.add_argument("--out", default="data/processed/xs_long")
     ap.add_argument("--nuclides", nargs="*", help="limit to these nuclides, e.g. U235 H1 (default: all)")
     ap.add_argument("--hdfs", action="store_true", help="write to HDFS (out is then an HDFS path)")
