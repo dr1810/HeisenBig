@@ -32,7 +32,8 @@ docker-compose.yml     ← shared environment (dev container + optional HDFS)
 docker/                ← Dockerfile, pinned requirements, HDFS image/config
 scripts/               ← download_endf.sh, download_point2025.sh, download_ace_sample.sh;
                          run_thin_e2e.sh (pipeline entry point)
-notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (stage 4 analysis)
+notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (stage 4 analysis),
+                         02_endf_vs_point2025 (MF=3 vs POINT2025 comparison)
 src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in container)
   spark.py             ← get_spark(hdfs=...) SparkSession factory
   etl.py               ← stage 1: ENDF files → long Parquet (Spark, one task per file)
@@ -42,7 +43,7 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   uq.py                ← stage 3: k_inf figure of merit, reference flux, Spark MC (latent vs full)
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline)
-docs/                  ← longer background notes
+docs/                  ← longer notes, e.g. endf_vs_point2025.md (data/compressor comparison)
 data/                  ← git-ignored. raw/, processed/, downloads/
 ```
 
@@ -230,10 +231,12 @@ Open:
   larger (−0.061 vs PCA +0.038) because it underestimates the flux-weighted U-238 σf and σc.
   Candidates: a flux-importance-weighted loss, more epochs (best checkpoints sit at the end of
   training), and re-checking on dense POINT2025 data, where the curve structure differs.
-- Compressor on POINT2025: PCA (k=64, N=20000) has median error 0.24 but wipes out U-238
-  capture resonances (rel. L2 0.89; collapsed σc 6.94 → 1.94 b), so k∞ goes 1.005 → 1.538.
-  Needs a compressor that keeps resonance-dominated rows (weighted loss, per-region models,
-  or a larger/local basis). The AE has not been run at N=20000 yet (input layer 2N = 40000).
+- Compressing resonance-dominated rows (POINT2025): PCA and AE both lose U-238 capture
+  (⟨σc⟩ 6.94 b → 1.94 / 0.87 b). Cause: log-space models return ~10^mean(log σ), a geometric
+  mean. Candidates: per-nuclide / per-region bases, a linear or variance-stabilised transform in
+  the RRR, flux-weighted AE loss. Details: docs/endf_vs_point2025.md.
+- MC prior: anchored latent std exceeds full-space std on POINT2025 (+24 % PCA, +56 % AE), so the
+  answer depends on the perturbation prior → replace the synthetic kernel by MF=33 covariances.
 - Multiple temperatures: only 293.6 K is wired into a run; `--temperature` picks one per run.
 
 Decisions (thin end-to-end pipeline, branch `feat/thin-e2e`, 2026-11-25):
@@ -317,3 +320,17 @@ Decisions (dense data, branch `feat/point2025`, 2026-12-07):
 - **Full run (293.6 K)**: 21.0 M long rows (MF=3: 0.54 M, 39×), wide 1758 × 20000. Wall clock:
   2.5 min (ETL 45 s, grid + PCA 78 s, UQ 25 s). k∞ (original) = 1.005, an infinite-dilution
   proxy (no self-shielding), vs 0.664 on MF=3. MC std: full 0.0042, latent PCA 0.0046.
+- **AE on POINT2025** (`--compressor ae`, default k ∈ {8, 32}): ~41 M parameters, 14 s/epoch on
+  2 threads, sweep 2,168 s. Held-out median rel. L2: AE k=32 0.33 vs PCA k=32 0.24, and
+  collapse error 0.109 vs 0.083. The mask head has nothing to do: only 0.1 % of the grid is
+  exactly 0 (MF=3: 49.5 %). PCA is the recommended compressor on dense data for now.
+- **Collapse error metric**: |⟨σ̂⟩ − ⟨σ⟩| / ⟨σ⟩ with the stage-3 flux weights, added to
+  `pca_errors.json` and `compressor_comparison.json`. `uq_summary.json["reactor_reconstruction"]`
+  holds rel. L2 and collapsed σ per reactor row and compressor. L2 alone hid the U-238 problem.
+- **`--latent-anchor`** adds `latent_<name>_anchored` methods: log σ = log σ_orig + g(z0+δ) − g(z0),
+  using the same draws as the plain method. The bias disappears (means within 3e-4 of the
+  original nominal on both sources). The plain methods are kept for comparison.
+- **`--uq-only`** reruns stage 3 from the saved wide table and models, avoiding the 36-min AE retrain.
+- **Torch MC concurrency**: latent methods with a torch model use ≤ `torch_partitions` (4)
+  Spark partitions. At N=20000, 10 concurrent workers each holding the AE crashed the JVM
+  (12 GB VM). Seeds are per batch, so the results are unchanged.
