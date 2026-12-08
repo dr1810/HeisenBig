@@ -93,18 +93,32 @@ def relative_errors(xs: np.ndarray, xs_rec: np.ndarray) -> np.ndarray:
     return np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0)
 
 
-def error_vs_k(model: PCACompressor, xs: np.ndarray, ks=K_CANDIDATES) -> list[dict]:
+def collapse_errors(xs: np.ndarray, xs_rec: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """Per-row relative error of the flux-collapsed one-group value |<rec> - <xs>| / <xs>,
+    with <g> = g @ w (w from ``uq.collapse_weights``). This is what k_inf sees; a curve
+    can have a large L2 error and a small collapse error (or vice versa). Rows with
+    <xs> = 0 get 0."""
+    a, b = xs @ w, xs_rec @ w
+    return np.where(a > 0, np.abs(b - a) / np.where(a > 0, a, 1.0), 0.0)
+
+
+def error_vs_k(model: PCACompressor, xs: np.ndarray, ks=K_CANDIDATES, w: np.ndarray | None = None) -> list[dict]:
     rows = []
     for k in ks:
         if k > model.pca.n_components_:
             continue
         m = model.with_k(k)
-        err = relative_errors(xs, m.decode(m.encode(xs)))
-        rows.append({
+        rec = m.decode(m.encode(xs))
+        err = relative_errors(xs, rec)
+        row = {
             "k": k, "mean_rel_err": float(err.mean()), "median_rel_err": float(np.median(err)),
             "p90_rel_err": float(np.quantile(err, 0.9)), "max_rel_err": float(err.max()),
             "explained_var": float(m.pca.explained_variance_ratio_[:k].sum()),
-        })
+        }
+        if w is not None:
+            ce = collapse_errors(xs, rec, w)
+            row |= {"median_collapse_err": float(np.median(ce)), "p90_collapse_err": float(np.quantile(ce, 0.9))}
+        rows.append(row)
     return rows
 
 
@@ -141,11 +155,18 @@ def train_val_split(nuclides, val_frac: float = 0.2, seed: int = 0,
     return train, val
 
 
-def heldout_row(name: str, k: int, model, xs_train: np.ndarray, xs_val: np.ndarray, **extra) -> dict:
-    """Reconstruction metrics for one (compressor, k) on the shared split."""
-    ev = relative_errors(xs_val, model.decode(model.encode(xs_val)))
+def heldout_row(name: str, k: int, model, xs_train: np.ndarray, xs_val: np.ndarray,
+                w: np.ndarray | None = None, **extra) -> dict:
+    """Reconstruction metrics for one (compressor, k) on the shared split. With flux
+    weights ``w``, also the one-group collapse error (see :func:`collapse_errors`)."""
+    rec_val = model.decode(model.encode(xs_val))
+    ev = relative_errors(xs_val, rec_val)
     et = relative_errors(xs_train, model.decode(model.encode(xs_train)))
-    return {"compressor": name, "k": k,
-            "val_median_rel_err": float(np.median(ev)), "val_mean_rel_err": float(ev.mean()),
-            "val_p90_rel_err": float(np.quantile(ev, 0.9)),
-            "train_median_rel_err": float(np.median(et))} | extra
+    row = {"compressor": name, "k": k,
+           "val_median_rel_err": float(np.median(ev)), "val_mean_rel_err": float(ev.mean()),
+           "val_p90_rel_err": float(np.quantile(ev, 0.9)),
+           "train_median_rel_err": float(np.median(et))}
+    if w is not None:
+        ce = collapse_errors(xs_val, rec_val, w)
+        row |= {"val_median_collapse_err": float(np.median(ce)), "val_p90_collapse_err": float(np.quantile(ce, 0.9))}
+    return row | extra

@@ -100,6 +100,18 @@ def test_pca_encode_decode_round_trip():
     assert compress.relative_errors(xs, m.decode(z)).max() < 1e-6
 
 
+def test_collapse_error_sees_what_l2_misses():
+    e = np.linspace(1.0, 2.0, 200)          # uniform ΔE: moving a peak keeps its weight
+    w = uq.collapse_weights(e, np.ones_like(e))
+    xs = np.ones((1, 200))
+    peaks = np.where(np.arange(200) % 20 == 10, 5.0, 1.0)[None]
+    shifted = np.roll(peaks, 3)                                               # peaks moved: ~same integral
+    ce = lambda ref, r: compress.collapse_errors(ref, r, w)[0]
+    assert ce(xs, xs) == 0 and ce(xs, 0.5 * xs) == pytest.approx(0.5)         # right shape, half the size
+    assert compress.relative_errors(peaks, shifted)[0] > 0.5 and ce(peaks, shifted) < 1e-9
+    assert compress.collapse_errors(np.zeros((1, 200)), xs, w)[0] == 0          # <xs> = 0 → 0
+
+
 def test_choose_k():
     rows = [{"k": 2, "median_rel_err": 0.5}, {"k": 4, "median_rel_err": 0.009}, {"k": 8, "median_rel_err": 0.001}]
     assert compress.choose_k(rows) == 4
@@ -171,6 +183,24 @@ def test_read_material_skips_unparseable_mf2():
     mat = etl.read_material(POINT / "ZA079197")
     assert (3, 102) in mat.section_data and not any(mf == 2 for mf, _ in mat.sections)
     assert mat.section_data[1, 451]["TEMP"] == pytest.approx(293.6)
+
+
+def test_anchored_latent_mc_is_centred_on_original():
+    e = grid.Grid(n=60).energies
+    xs = np.vstack([np.full(60, 2.0), np.full(60, 1.0)])
+    train = np.vstack([xs, 1.5 * xs, 0.7 * xs])
+    train[:, :30] *= np.array([1, 3, 0.2, 5, 0.5, 2])[:, None]    # make the rank-1 PCA unable to fit xs
+    model = compress.PCACompressor(k=1, k_max=1).fit(train)
+    ctx = _toy_mc_ctx(model, xs, e) | {"scale": 1e-9}            # ~no perturbation
+    plain = uq.run_batch(0, ctx, "latent_pca")
+    anch = uq.run_batch(0, ctx | {"anchor": True}, "latent_pca_anchored")
+    assert all(r[2] == pytest.approx(1.6, rel=1e-6) for r in anch)  # original nominal k = 2.4·2/3
+    assert abs(plain[0][2] - 1.6) > 1e-3                            # plain one carries PCA's bias
+    # same draws: identical perturbation pattern in log space
+    ctx2 = ctx | {"scale": 0.5}
+    a = uq.run_batch(0, ctx2 | {"anchor": True}, "latent_pca_anchored")
+    b = uq.run_batch(0, ctx2 | {"anchor": True}, "latent_pca_anchored")
+    assert a == b and len({r[2] for r in a}) > 1
 
 
 def test_latent_scale_calibration_hits_target():

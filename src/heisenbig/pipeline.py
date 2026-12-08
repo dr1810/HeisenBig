@@ -45,7 +45,10 @@ def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: in
         k: int | None = None, hdfs: bool = False, hdfs_root: str = "/heisenbig",
         uq_cfg: uq.UQConfig | None = None, compressor: str = "pca",
         ae_cfg: autoencoder.AEConfig | None = None, ae_ks=(8, 16, 32, 64),
-        grid_mode: str = "point") -> dict:
+        grid_mode: str = "point", uq_only: bool = False) -> dict:
+    """Stages 1→3. ``uq_only`` reruns stage 3 from the stage 1/2 outputs already in ``out``
+    (wide table, grid, models/pca.joblib, models/ae.pt if present), e.g. to change UQ
+    settings without retraining the autoencoder."""
     out_dir = Path(out)
     out_dir.mkdir(parents=True, exist_ok=True)
     # Parquet datasets go to HDFS with --hdfs; JSON/model artifacts always stay local.
@@ -54,6 +57,8 @@ def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: in
 
     spark = get_spark("heisenbig-thin-e2e", hdfs=hdfs)
     spark.sparkContext.setLogLevel("ERROR")
+    if uq_only:
+        return _rerun_uq(spark, raw_dir, out_dir, uri, n_samples, uq_cfg)
     summary: dict = {"out": str(out_dir), "raw_dir": str(raw_dir), "hdfs": hdfs, "uris": uri, "stages": {}}
     t_all = time.perf_counter()
 
@@ -67,8 +72,9 @@ def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: in
     g = grid.Grid(n=n_grid, mode=grid_mode)
     s2 = grid.resample_long(spark, uri["xs_long"], uri["xs_wide"], g, out_dir / "xs_wide_grid.json")
     meta, X = grid.load_wide(spark, uri["xs_wide"])
+    w = uq.collapse_weights(g.energies, uq.reference_flux(g.energies, (uq_cfg or uq.UQConfig()).flux))
     model = compress.PCACompressor(k=max(compress.K_CANDIDATES), k_max=max(compress.K_CANDIDATES)).fit(X)
-    errs = compress.error_vs_k(model, X)
+    errs = compress.error_vs_k(model, X, w=w)
     k_chosen = k or compress.choose_k(errs)
     model = model.with_k(k_chosen)
     model.save(out_dir / "models" / "pca.joblib")
@@ -80,7 +86,7 @@ def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: in
             stale.unlink(missing_ok=True)
     else:
         compressors["ae"], s2_extra = _fit_autoencoder(meta, X, out_dir, ae_cfg or autoencoder.AEConfig(),
-                                                       ae_ks, k, (uq_cfg or uq.UQConfig()).densities)
+                                                       ae_ks, k, (uq_cfg or uq.UQConfig()).densities, w)
     summary["stages"]["2_grid_compress"] = s2 | {
         "chosen_k": k_chosen, "matrix_shape": list(X.shape), **s2_extra,
         "seconds": round(time.perf_counter() - t, 1)}
@@ -93,14 +99,34 @@ def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: in
     summary["stages"]["3_uq"] = {
         "k_inf_original": s3["k_inf_nominal_original"],
         "k_inf_reconstructed": s3["k_inf_nominal_reconstructed"],
-        "mc": s3["mc"], "seconds": round(time.perf_counter() - t, 1)}
+        "mc": s3["mc"], "latent_anchor": cfg.latent_anchor, "seconds": round(time.perf_counter() - t, 1)}
 
     summary["total_seconds"] = round(time.perf_counter() - t_all, 1)
     (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=1))
     return summary
 
 
-def _fit_autoencoder(meta, X, out_dir: Path, cfg, ks, k_forced, reactor_nuclides):
+def _rerun_uq(spark, raw_dir, out_dir: Path, uri: dict, n_samples: int, uq_cfg) -> dict:
+    summary = json.loads((out_dir / "run_summary.json").read_text())
+    g = grid.Grid.load(out_dir / "xs_wide_grid.json")
+    meta, X = grid.load_wide(spark, uri["xs_wide"])
+    compressors = {"pca": compress.PCACompressor.load(out_dir / "models" / "pca.joblib")}
+    if (out_dir / "models" / "ae.pt").exists():
+        compressors["ae"] = autoencoder.AECompressor.load(out_dir / "models" / "ae.pt")
+    t = time.perf_counter()
+    cfg = uq_cfg or uq.UQConfig(n_samples=n_samples)
+    s3 = uq.run_uq(spark, meta, X, g.energies, compressors, raw_dir, uri["uq/samples"],
+                   out_dir / "uq_summary.json", cfg)
+    summary["stages"]["3_uq"] = {
+        "k_inf_original": s3["k_inf_nominal_original"],
+        "k_inf_reconstructed": s3["k_inf_nominal_reconstructed"],
+        "mc": s3["mc"], "latent_anchor": cfg.latent_anchor, "uq_only_rerun": True,
+        "seconds": round(time.perf_counter() - t, 1)}
+    (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=1))
+    return summary
+
+
+def _fit_autoencoder(meta, X, out_dir: Path, cfg, ks, k_forced, reactor_nuclides, w=None):
     """Shared held-out split → PCA and AE at each k → comparison table → AE at chosen k."""
     tr, va = compress.train_val_split(meta["nuclide"].to_numpy(), force_train=list(reactor_nuclides))
     in_sample = len(va) == 0
@@ -112,13 +138,13 @@ def _fit_autoencoder(meta, X, out_dir: Path, cfg, ks, k_forced, reactor_nuclides
     rows = []
     for kk in ks:   # PCA refit on the training split only, so the comparison is fair
         p = compress.PCACompressor(k=kk, k_max=kk).fit(X[tr])
-        rows.append(compress.heldout_row("pca", kk, p, X[tr], X[va]))
+        rows.append(compress.heldout_row("pca", kk, p, X[tr], X[va], w=w))
     t = time.perf_counter()
     trained = autoencoder.train_sweep(X[tr], X[va], ks, cfg)
     sweep_s = round(time.perf_counter() - t, 1)
     ae_rows = []
     for kk, (m, info) in trained.items():
-        ae_rows.append(compress.heldout_row("ae", kk, m, X[tr], X[va], best_epoch=info["best_epoch"],
+        ae_rows.append(compress.heldout_row("ae", kk, m, X[tr], X[va], w=w, best_epoch=info["best_epoch"],
                                             train_seconds=info["seconds"]))
     k_ae = k_forced if k_forced in trained else compress.choose_k_tolerance(ae_rows, "val_median_rel_err")
     ae = trained[k_ae][0]
@@ -151,7 +177,12 @@ def main(argv=None):
     ap.add_argument("--compressor", choices=["pca", "ae"], default="pca",
                     help="ae: also train the masked autoencoder and compare it with PCA")
     ap.add_argument("--ae-epochs", type=int, default=None, help="default 150 (quick: 40)")
-    ap.add_argument("--ae-ks", type=int, nargs="*", default=None, help="default 8 16 32 64 (quick: 4 8)")
+    ap.add_argument("--ae-ks", type=int, nargs="*", default=None,
+                    help="default 8 16 32 64 (point: 8 32; quick: 4 8)")
+    ap.add_argument("--latent-anchor", action="store_true",
+                    help="also run latent MC centred on the original curves (latent_*_anchored); recommended for --source point")
+    ap.add_argument("--uq-only", action="store_true",
+                    help="rerun stage 3 only, from the stage 1/2 outputs already in --out")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         datefmt="%H:%M:%S")
@@ -165,10 +196,12 @@ def main(argv=None):
                           (True, True): 2000, (True, False): 20000}[(point, a.quick)]
     n_samples = a.n_samples or (400 if a.quick else 2000)
     ae_cfg = autoencoder.AEConfig(epochs=a.ae_epochs or (40 if a.quick else 150))
-    ae_ks = a.ae_ks or ([4, 8] if a.quick else [8, 16, 32, 64])
-    summary = run(raw_dir, out, nuclides, n_grid, n_samples, a.k, a.hdfs,
+    # point (N=20000): the AE has ~41 M parameters, ~14 s/epoch on 2 threads, so sweep fewer k
+    ae_ks = a.ae_ks or ([4, 8] if a.quick else [8, 32] if point else [8, 16, 32, 64])
+    uq_cfg = uq.UQConfig(n_samples=n_samples, latent_anchor=a.latent_anchor)
+    summary = run(raw_dir, out, nuclides, n_grid, n_samples, a.k, a.hdfs, uq_cfg=uq_cfg,
                   compressor=a.compressor, ae_cfg=ae_cfg, ae_ks=ae_ks,
-                  grid_mode="average" if point else "point")
+                  grid_mode="average" if point else "point", uq_only=a.uq_only)
     print(json.dumps(summary, indent=1))
 
 

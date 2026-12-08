@@ -23,6 +23,14 @@ seeded per batch → reproducible regardless of partitioning):
 All noise levels are calibrated to the same RMS relative xs perturbation
 (latent: empirically, since latent units are compressor-specific).
 
+``latent_anchor=True`` adds ``latent_<name>_anchored`` methods (same random draws as
+``latent_<name>``) that centre the samples on the *original* curves instead of the
+reconstruction: log10 xs = f_orig + [g(z0 + δ) − g(z0)], g = the compressor's decode in
+log10 space. The latent space still defines the perturbation directions, but the
+compressor's nominal error no longer biases k_inf. This matters for dense data,
+where log-space compressors smooth the resonances away (10^mean(log σ) is a
+geometric mean, far below ∫σ dE).
+
 CAVEAT: with ``--source endf`` (MF=3 only) the resolved resonance region holds
 only a background, so absolute k_inf is not physical. ``--source point``
 (POINT2025) has the resonances; k_inf is then infinite-dilution (no resonance
@@ -39,7 +47,7 @@ from pathlib import Path
 
 import numpy as np
 
-from heisenbig.compress import from_features, to_features
+from heisenbig.compress import collapse_errors, from_features, relative_errors, to_features
 from heisenbig.grid import resample
 
 log = logging.getLogger(__name__)
@@ -158,6 +166,8 @@ class UQConfig:
     corr_len_decades: float = 0.5        # full-space correlation length in log10(E)
     full_corr_n: int = 2000              # max points for the full-space correlation factor
     max_batch_values: int = 4_000_000    # cap on samples·rows·N per Spark task (memory)
+    torch_partitions: int = 4            # max concurrent tasks for torch-model methods (memory)
+    latent_anchor: bool = False          # also run latent MC around the original curves (module doc)
     seed: int = 42
     densities: dict = field(default_factory=lambda: dict(DEFAULT_DENSITIES))
     flux: FluxSpec = field(default_factory=FluxSpec)
@@ -190,7 +200,8 @@ def run_batch(batch_id: int, ctx: dict, method: str) -> list[tuple]:
     Compressor. ``full`` perturbs log10(xs) with correlated noise on the grid."""
     n0 = batch_id * ctx["batch_size"]
     b = min(ctx["batch_size"], ctx["n_samples"] - n0)
-    code = _METHOD_SEED.get(method, sum(map(ord, method)))
+    base_method = method.removesuffix("_anchored")          # anchored variants reuse the same draws
+    code = _METHOD_SEED.get(base_method, sum(map(ord, base_method)))
     rng = np.random.default_rng([ctx["seed"], code, batch_id])
     R = len(ctx["rows"])
     if method.startswith("latent"):
@@ -202,6 +213,8 @@ def run_batch(batch_id: int, ctx: dict, method: str) -> list[tuple]:
         z = z0[None] + ctx["scale"] * ctx["code_std"] * rng.standard_normal((b, R, z0.shape[1]))
         xs = model.decode(z.reshape(b * R, -1)).reshape(b, R, -1)
         nom = ctx["xs_rec"]
+        if ctx.get("anchor"):
+            xs, nom = anchor_to_original(xs, nom, ctx["xs_orig"]), ctx["xs_orig"]
     else:
         f0 = ctx["f0"]                                       # [R, N]
         eps = rng.standard_normal((b * R, ctx["L"].shape[1])) @ ctx["L"].T
@@ -213,6 +226,13 @@ def run_batch(batch_id: int, ctx: dict, method: str) -> list[tuple]:
     k = _fom_from_rows(xs, ctx)
     rel = [_rel_pert_rms(xs[i], nom) for i in range(b)]
     return [(method, n0 + i, float(k[i]), rel[i]) for i in range(b)]
+
+
+def anchor_to_original(xs_dec: np.ndarray, xs_rec: np.ndarray, xs_orig: np.ndarray) -> np.ndarray:
+    """Move decoded samples onto the original curves: log10 xs = f_orig + (f_dec − f_rec).
+    Where the decoded or reconstructed value is exactly 0 (AE mask), the shift is 0."""
+    shift = np.where((xs_dec > 0) & (xs_rec > 0), to_features(xs_dec) - to_features(xs_rec), 0.0)
+    return from_features(to_features(xs_orig) + shift)
 
 
 def corr_factor(log10_e: np.ndarray, corr_len: float) -> np.ndarray:
@@ -286,7 +306,7 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
     k_orig = float(_fom_from_rows(xs_orig[None], base)[0])
     log.info("nominal k_inf (original curves): %.5f", k_orig)
 
-    method_ctx, k_rec, latent_info = {}, {}, {}
+    method_ctx, k_rec, latent_info, recon = {}, {}, {}, {}
     for name, model in compressors.items():
         z0 = model.encode(xs_orig)
         xs_rec = model.decode(z0)
@@ -297,8 +317,15 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
         c, measured = calibrate_latent_scale(model, z0, s, xs_rec, cfg.target_rel_pert, cfg.seed)
         k_rec[name] = float(_fom_from_rows(xs_rec[None], base)[0])
         latent_info[name] = {"k": int(model.k), "scale": c, "calibrated_rel_pert": measured}
+        l2, ce = relative_errors(xs_orig, xs_rec), collapse_errors(xs_orig, xs_rec, w)
+        recon[name] = {f"{n}/MT{mt}": {"rel_l2": float(l2[r]), "collapse_err": float(ce[r]),
+                                       "collapsed_orig_b": float(xs_orig[r] @ w),
+                                       "collapsed_rec_b": float(xs_rec[r] @ w)}
+                       for r, (n, mt) in enumerate(rows)}
         method_ctx[f"latent_{name}"] = base | {"model": model, "z0": z0, "xs_rec": xs_rec,
                                                "code_std": s, "scale": c}
+        if cfg.latent_anchor:
+            method_ctx[f"latent_{name}_anchored"] = method_ctx[f"latent_{name}"] | {"anchor": True}
         log.info("nominal k_inf (%s, k=%d): %.5f | latent scale %.4g", name, model.k, k_rec[name], c)
     method_ctx["full"] = base  # L added inside the timed section below
 
@@ -327,7 +354,11 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
                 L, interp = coarse_noise_plan(le, cfg.full_corr_n, cfg.corr_len_decades)
                 mctx = mctx | {"L": L, "interp": interp}
         bc = sc.broadcast(mctx)
-        out = (sc.parallelize(range(n_batches), n_batches)
+        # a torch model costs ~0.5-1 GB per Python worker at N=20000; fewer partitions
+        # bound concurrent copies (batches stay seeded by batch id → same results)
+        heavy = hasattr(mctx.get("model"), "net")
+        n_parts = min(n_batches, cfg.torch_partitions) if heavy else n_batches
+        out = (sc.parallelize(range(n_batches), n_parts)
                  .flatMap(lambda b, m=method, bc=bc: run_batch(b, bc.value, m))
                  .collect())
         seconds = time.perf_counter() - t0
@@ -348,7 +379,7 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
 
     summary = {
         "k_inf_nominal_original": k_orig, "k_inf_nominal_reconstructed": k_rec,
-        "latent": latent_info, "perturbed_rows": [f"{n}/MT{mt}" for n, mt in rows],
+        "latent": latent_info, "reactor_reconstruction": recon, "perturbed_rows": [f"{n}/MT{mt}" for n, mt in rows],
         "nu_source": nu_src, "sigma_log10_full": base["sigma_f"],
         "config": asdict(cfg) | {"flux": asdict(cfg.flux), "effective_batch_size": batch_size},
         "mc": results,
