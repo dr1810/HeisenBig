@@ -170,3 +170,124 @@ def heldout_row(name: str, k: int, model, xs_train: np.ndarray, xs_val: np.ndarr
         ce = collapse_errors(xs_val, rec_val, w)
         row |= {"val_median_collapse_err": float(np.median(ce)), "val_p90_collapse_err": float(np.quantile(ce, 0.9))}
     return row | extra
+
+
+class HybridPCACompressor:
+    """PCA with linear features in a resonance window and log10 features elsewhere.
+
+    Log-space compressors return roughly 10^mean(log σ) where they cannot follow the
+    resonances: a geometric mean, far below the ∫σ dE that reaction rates need
+    (POINT2025 U-238 capture: 6.94 b → 1.94 b). Inside ``window`` (eV) this model
+    uses linear σ instead, so smoothing errors average out instead of biasing low.
+
+    Features per curve:
+        s      = mean σ over the window (row scale; kept exactly as latent coordinate 0)
+        lin    = σ_window / s                      (linear, scale-free)
+        lg     = log10(σ_outside + EPS)
+    PCA (k − 1 components) runs on [lg / a_log, β · lin / a_lin], with a_* the global
+    std of each block so neither dominates by units; β re-weights the window block.
+    The latent vector is z = [log10(s + EPS), PCA codes], i.e. k numbers in total.
+    """
+
+    def __init__(self, energies: np.ndarray, k: int = 16, window=(1.0, 2.0e4), beta: float = 1.0,
+                 random_state: int = 0):
+        self.energies = np.asarray(energies, dtype=float)
+        self.k, self.window, self.beta, self.random_state = k, tuple(window), beta, random_state
+        self.win = (self.energies >= window[0]) & (self.energies <= window[1])
+        if not self.win.any():
+            raise ValueError(f"window {window} contains no grid energy")
+        self.pca, self.a_log, self.a_lin = None, 1.0, 1.0
+
+    def _split(self, xs: np.ndarray):
+        xs = np.atleast_2d(xs)
+        w = np.clip(xs[:, self.win], 0.0, None)
+        s = w.mean(axis=1)
+        lin = w / np.where(s > 0, s, 1.0)[:, None]
+        return np.log10(s + EPS), lin, to_features(xs[:, ~self.win])
+
+    def _stack(self, lin, lg):
+        return np.hstack([lg / self.a_log, self.beta * lin / self.a_lin])
+
+    def fit(self, xs: np.ndarray) -> "HybridPCACompressor":
+        from sklearn.decomposition import PCA
+
+        _, lin, lg = self._split(xs)
+        self.a_log = float(lg.std() or 1.0)
+        self.a_lin = float(lin.std() or 1.0)
+        n_comp = min(self.k - 1, xs.shape[0], xs.shape[1])
+        self.pca = PCA(n_components=max(n_comp, 1), random_state=self.random_state).fit(self._stack(lin, lg))
+        return self
+
+    def encode(self, xs: np.ndarray) -> np.ndarray:
+        ls, lin, lg = self._split(xs)
+        return np.hstack([ls[:, None], self.pca.transform(self._stack(lin, lg))])
+
+    def decode(self, z: np.ndarray) -> np.ndarray:
+        z = np.atleast_2d(z)
+        f = self.pca.inverse_transform(z[:, 1:])
+        n_out = int((~self.win).sum())
+        out = np.empty((len(z), len(self.energies)))
+        out[:, ~self.win] = from_features(f[:, :n_out] * self.a_log)
+        lin = np.clip(f[:, n_out:] * self.a_lin / self.beta, 0.0, None)
+        out[:, self.win] = lin * (10.0 ** z[:, :1])
+        return out
+
+    def save(self, path: str | Path) -> None:
+        import joblib
+
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(self, path)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "HybridPCACompressor":
+        import joblib
+
+        return joblib.load(path)
+
+
+class WindowMeanPCACompressor:
+    """Log-space PCA plus one exact coordinate: the mean σ over an energy ``window``.
+
+    Control for :class:`HybridPCACompressor`: same latent budget (k − 1 PCA codes +
+    log10 window mean), but the shape stays in log space and only the decoded window
+    is rescaled so its mean matches the stored one. On a log-uniform grid with a 1/E
+    flux every window column has the same collapse weight, so this keeps the window's
+    contribution to the one-group ⟨σ⟩ exact while leaving the log shape untouched.
+    """
+
+    def __init__(self, energies: np.ndarray, k: int = 16, window=(1.0, 2.0e4), random_state: int = 0):
+        self.energies = np.asarray(energies, dtype=float)
+        self.k, self.window = k, tuple(window)
+        self.win = (self.energies >= window[0]) & (self.energies <= window[1])
+        if not self.win.any():
+            raise ValueError(f"window {window} contains no grid energy")
+        self.pca = PCACompressor(k=max(k - 1, 1), k_max=max(k - 1, 1), random_state=random_state)
+
+    def fit(self, xs: np.ndarray) -> "WindowMeanPCACompressor":
+        self.pca.fit(xs)
+        return self
+
+    def encode(self, xs: np.ndarray) -> np.ndarray:
+        xs = np.atleast_2d(xs)
+        s = np.clip(xs[:, self.win], 0.0, None).mean(axis=1)
+        return np.hstack([np.log10(s + EPS)[:, None], self.pca.encode(xs)])
+
+    def decode(self, z: np.ndarray) -> np.ndarray:
+        z = np.atleast_2d(z)
+        out = self.pca.decode(z[:, 1:])
+        m = out[:, self.win].mean(axis=1)
+        target = np.clip(10.0 ** z[:, 0] - EPS, 0.0, None)
+        out[:, self.win] *= np.where(m > 0, target / np.where(m > 0, m, 1.0), 0.0)[:, None]
+        return out
+
+    def save(self, path: str | Path) -> None:
+        import joblib
+
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(self, path)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "WindowMeanPCACompressor":
+        import joblib
+
+        return joblib.load(path)

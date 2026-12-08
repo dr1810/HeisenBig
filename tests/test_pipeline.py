@@ -112,6 +112,31 @@ def test_collapse_error_sees_what_l2_misses():
     assert compress.collapse_errors(np.zeros((1, 200)), xs, w)[0] == 0          # <xs> = 0 → 0
 
 
+@pytest.mark.parametrize("cls", ["HybridPCACompressor", "WindowMeanPCACompressor"])
+def test_window_compressors_keep_window_mean(tmp_path, cls):
+    """Both resonance-window compressors store the window mean exactly (coordinate 0),
+    so a low-rank model cannot bias the window integral, unlike plain log-PCA."""
+    e = grid.Grid(n=120).energies
+    rng = np.random.default_rng(0)
+    win = (e >= 1.0) & (e <= 2e4)
+    X = np.vstack([np.where(win, 1 + 50 * (rng.random(120) > 0.9) * rng.random(120), 1.0) * rng.uniform(0.5, 5)
+                   for _ in range(40)])                                    # random "resonance combs" in the window
+    m = getattr(compress, cls)(e, k=4, window=(1.0, 2e4)).fit(X)
+    rec = m.decode(m.encode(X))
+    assert rec.shape == X.shape and np.all(rec >= 0) and m.encode(X).shape == (40, 4)
+    log_pca = compress.PCACompressor(k=4, k_max=4).fit(X)
+    r_log = log_pca.decode(log_pca.encode(X))
+    ratio = lambda r: r[:, win].mean(1) / X[:, win].mean(1)
+    assert np.median(ratio(r_log)) < 0.9                                  # geometric-mean bias of log-PCA
+    if cls == "WindowMeanPCACompressor":                                   # exact up to float error
+        np.testing.assert_allclose(ratio(rec), 1.0, rtol=1e-9)
+    else:   # mean-free linear components keep the mean; clipping negatives biases it up a little
+        assert np.median(np.abs(ratio(rec) - 1)) < np.median(np.abs(ratio(r_log) - 1))
+        assert np.all(ratio(rec) >= 1 - 1e-9)
+    m.save(tmp_path / "m.joblib")
+    np.testing.assert_allclose(getattr(compress, cls).load(tmp_path / "m.joblib").decode(m.encode(X)), rec)
+
+
 def test_choose_k():
     rows = [{"k": 2, "median_rel_err": 0.5}, {"k": 4, "median_rel_err": 0.009}, {"k": 8, "median_rel_err": 0.001}]
     assert compress.choose_k(rows) == 4
