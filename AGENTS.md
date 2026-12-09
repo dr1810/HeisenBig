@@ -30,8 +30,10 @@ safety-relevant quantities.
 AGENTS.md              ← this file (CLAUDE.md just points here)
 docker-compose.yml     ← shared environment (dev container + optional HDFS)
 docker/                ← Dockerfile, pinned requirements, HDFS image/config
-scripts/               ← data download scripts; run_thin_e2e.sh (pipeline entry point)
-notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (stage 4 analysis)
+scripts/               ← download_endf.sh, download_point2025.sh, download_ace_sample.sh;
+                         run_thin_e2e.sh (pipeline entry point)
+notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (stage 4 analysis),
+                         02_endf_vs_point2025 (MF=3 vs POINT2025 comparison)
 src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in container)
   spark.py             ← get_spark(hdfs=...) SparkSession factory
   etl.py               ← stage 1: ENDF files → long Parquet (Spark, one task per file)
@@ -41,7 +43,7 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   uq.py                ← stage 3: k_inf figure of merit, reference flux, Spark MC (latent vs full)
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline)
-docs/                  ← longer background notes
+docs/                  ← longer notes, e.g. endf_vs_point2025.md (data/compressor comparison)
 data/                  ← git-ignored. raw/, processed/, downloads/
 ```
 
@@ -50,9 +52,11 @@ Data layout (after running the scripts):
 | Path | Content |
 |---|---|
 | `data/raw/endf-b8.1/neutrons/n-ZZZ_Sy_AAA.endf` | 558 ENDF-6 neutron sublibrary files (~1.3 GB) |
+| `data/raw/point2025/<T>/ZAzzzaaa[.mN]` | POINT2025 pointwise files per temperature (293.6 K: 558 files, ~0.7 GB) |
 | `data/raw/ace/80198.710nc` | One sample ACE table (Hg-198, ENDF/B-VII.1, 293.6 K) |
 | `data/processed/` | Full pipeline outputs (see `pipeline.py` docstring for the file list) |
 | `data/processed/quick/` | `--quick` run outputs (kept separate so they never overwrite the full run) |
+| `data/processed/point2025-<T>/` | `--source point` run outputs (`quick/` inside for `--quick`) |
 
 ---
 
@@ -60,6 +64,7 @@ Data layout (after running the scripts):
 
 ```bash
 bash scripts/download_endf.sh          # ENDF/B-VIII.1 neutrons (~344 MB download)
+bash scripts/download_point2025.sh     # POINT2025 293.6 K, dense pointwise (~243 MB download)
 bash scripts/download_ace_sample.sh    # optional: one ACE table for the ACE examples
 docker compose up -d --build           # JupyterLab → http://localhost:8888 (no token)
 docker compose exec dev bash           # shell inside the container
@@ -220,15 +225,19 @@ Wide table (`xs_wide/`): one row per (nuclide, MT) with metadata + `n_points` + 
 ## 8. Open questions / decisions log
 
 Open:
-- Dense pointwise source: POINT2025 vs ACE Lib81 vs reconstruct ourselves (openmc). *Undecided.*
-  POINT2025 293.6 K was spot-checked: it parses directly with `endf.Material` and has 40–1,900×
-  more points than MF=3 (e.g. U-238 MT102: 110 → 211,133). Leading candidate.
 - UQ figure of merit: k∞ proxy vs real transport (OpenMC). *Undecided.*
 - Cluster target: local Docker for dev; course cluster (Dataproc/HPC) for scale runs. *TBD.*
 - Compressor: the masked AE beats PCA on reconstruction (below), but its nominal k∞ bias is
   larger (−0.061 vs PCA +0.038) because it underestimates the flux-weighted U-238 σf and σc.
   Candidates: a flux-importance-weighted loss, more epochs (best checkpoints sit at the end of
   training), and re-checking on dense POINT2025 data, where the curve structure differs.
+- Compressing resonance-dominated rows (POINT2025): PCA and AE both lose U-238 capture
+  (⟨σc⟩ 6.94 b → 1.94 / 0.87 b). Cause: log-space models return ~10^mean(log σ), a geometric
+  mean. Candidates: per-nuclide / per-region bases, a linear or variance-stabilised transform in
+  the RRR, flux-weighted AE loss. Details: docs/endf_vs_point2025.md.
+- MC prior: anchored latent std exceeds full-space std on POINT2025 (+24 % PCA, +56 % AE), so the
+  answer depends on the perturbation prior → replace the synthetic kernel by MF=33 covariances.
+- Multiple temperatures: only 293.6 K is wired into a run; `--temperature` picks one per run.
 
 Decisions (thin end-to-end pipeline, branch `feat/thin-e2e`, 2026-11-25):
 - **Data**: thin version uses ENDF MF=3 at 0 K, MT 1/2/18/102 only. MF=3 is only a background
@@ -284,3 +293,44 @@ Decisions (autoencoder option, branch `feat/autoencoder`, 2026-11-26):
   artifacts stay local. After `--profile hdfs up`, run
   `docker compose exec namenode hdfs dfsadmin -safemode wait` before writing, or the namenode
   rejects writes while still in safe mode.
+
+Decisions (dense data, branch `feat/point2025`, 2026-12-07):
+- **Source**: NNDC POINT2025 (PREPRO 2025: resonances reconstructed, Doppler-broadened, all
+  lin-lin, MF=1–3), chosen over ACE Lib81 (~9.4 GB, MeV units, ACE-only tooling) and openmc
+  reconstruction (new dependency). `--source point --temperature 293.6K`; the default stays
+  `--source endf`, whose outputs are bit-identical to before.
+- **Download**: `scripts/download_point2025.sh [T ...]`. NNDC publishes no checksum for POINT2025,
+  so the 293.6 K MD5 is recorded in the script and other temperatures get `gzip -t`.
+- **Names**: `ZA092235` → `U235`, `ZA095242.m1` → `Am242_m1`, so nuclide names match the ENDF
+  library one-to-one (558 = 558). `temperature_k` comes from MF=1/MT=451 TEMP and `source` from
+  the filename.
+- **MF=2 is dropped before parsing** (`etl.read_material`): endf 0.1.12 fails on the
+  unresolved-region MF=2 records of 53 POINT2025 files (float-formatted integer fields). We never
+  use MF=2. With it dropped, 558/558 files parse.
+- **Grid mode `average`** for point data: exact lin-lin bin averages (edges at the geometric
+  midpoints). Point sampling aliases narrow resonances. One-group U-238 σc error vs a
+  400k-point reference is +4.4 % (N=2000), −1.6 % (5000), +0.19 % (10000) and −0.01 % (20000)
+  with point sampling, but ≤ 0.02 % at every N with averaging. The default N for point is 20000
+  (quick: 2000). Averaging makes the grid size choose how much resonance shape is kept, not
+  the k∞ accuracy.
+- **Full-space MC at large N**: an N×N `eigh` is infeasible at N=20000. When N > `full_corr_n`
+  (2000), noise is drawn on a 2000-point log grid and linearly interpolated, so runs with N ≤ 2000
+  are unchanged. The MC batch is capped at `max_batch_values` = 4e6 (samples × rows × N) per Spark
+  task: 250 → 33 samples at N=20000.
+- **Full run (293.6 K)**: 21.0 M long rows (MF=3: 0.54 M, 39×), wide 1758 × 20000. Wall clock:
+  2.5 min (ETL 45 s, grid + PCA 78 s, UQ 25 s). k∞ (original) = 1.005, an infinite-dilution
+  proxy (no self-shielding), vs 0.664 on MF=3. MC std: full 0.0042, latent PCA 0.0046.
+- **AE on POINT2025** (`--compressor ae`, default k ∈ {8, 32}): ~41 M parameters, 14 s/epoch on
+  2 threads, sweep 2,168 s. Held-out median rel. L2: AE k=32 0.33 vs PCA k=32 0.24, and
+  collapse error 0.109 vs 0.083. The mask head has nothing to do: only 0.1 % of the grid is
+  exactly 0 (MF=3: 49.5 %). PCA is the recommended compressor on dense data for now.
+- **Collapse error metric**: |⟨σ̂⟩ − ⟨σ⟩| / ⟨σ⟩ with the stage-3 flux weights, added to
+  `pca_errors.json` and `compressor_comparison.json`. `uq_summary.json["reactor_reconstruction"]`
+  holds rel. L2 and collapsed σ per reactor row and compressor. L2 alone hid the U-238 problem.
+- **`--latent-anchor`** adds `latent_<name>_anchored` methods: log σ = log σ_orig + g(z0+δ) − g(z0),
+  using the same draws as the plain method. The bias disappears (means within 3e-4 of the
+  original nominal on both sources). The plain methods are kept for comparison.
+- **`--uq-only`** reruns stage 3 from the saved wide table and models, avoiding the 36-min AE retrain.
+- **Torch MC concurrency**: latent methods with a torch model use ≤ `torch_partitions` (4)
+  Spark partitions. At N=20000, 10 concurrent workers each holding the AE crashed the JVM
+  (12 GB VM). Seeds are per batch, so the results are unchanged.

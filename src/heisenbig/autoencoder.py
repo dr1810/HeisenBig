@@ -129,7 +129,7 @@ class AECompressor:
                 ref = xs_val if xs_val is not None and len(xs_val) else xs_train
                 err = relative_errors(ref, self.decode(self.encode(ref)))
                 score = float(np.median(err))
-                history.append({"epoch": epoch, "loss": float(loss), "val_median_rel_err": score})
+                history.append({"epoch": epoch, "loss": float(loss.detach()), "val_median_rel_err": score})
                 if score < best[0]:
                     best = (score, {k: v.clone() for k, v in self.net.state_dict().items()}, epoch)
         self.net.load_state_dict(best[1])

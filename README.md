@@ -12,6 +12,7 @@ Requirements: Docker Desktop (or Docker Engine + Compose v2). The setup works na
 ```bash
 # 1. Data (not in git)
 bash scripts/download_endf.sh          # ENDF/B-VIII.1 neutron sublibrary: 558 files, ~1.3 GB unpacked
+bash scripts/download_point2025.sh     # optional: POINT2025 293.6 K, resonances reconstructed (243 MB; 0.7 GB unpacked)
 bash scripts/download_ace_sample.sh    # optional: 80198.710nc ACE sample (streams a 3.5 GB archive)
 
 # 2. Environment
@@ -54,11 +55,18 @@ bash scripts/run_thin_e2e.sh --quick                  # 8 nuclides, N=500, 400 s
 bash scripts/run_thin_e2e.sh                          # all 558 files, N=2000, 2000 samples → data/processed/  (~1.5 min)
 bash scripts/run_thin_e2e.sh --compressor ae          # + autoencoder sweep k ∈ {8,16,32,64}, 150 epochs  (~7 min)
 bash scripts/run_thin_e2e.sh --quick --compressor ae  # AE plumbing check: k ∈ {4,8}, 40 epochs  (~50 s)
-bash scripts/run_thin_e2e.sh --help    # --nuclides, --n-grid, --n-samples, --k, --hdfs, --out, --ae-epochs, --ae-ks
+bash scripts/run_thin_e2e.sh --source point          # POINT2025 293.6 K, N=20000 bin-averaged → data/processed/point2025-293.6K/  (~2.5 min)
+bash scripts/run_thin_e2e.sh --source point --quick  # 8 nuclides, N=2000  (~30 s)
+bash scripts/run_thin_e2e.sh --source point --compressor ae --latent-anchor   # + AE (k ∈ {8,32}) + anchored latent MC  (~40 min)
+bash scripts/run_thin_e2e.sh --source point --uq-only --latent-anchor        # rerun stage 3 only, from saved models
+bash scripts/run_thin_e2e.sh --help    # --source, --temperature, --latent-anchor, --uq-only, --nuclides, --n-grid, --n-samples, --k, --hdfs, --out, --ae-epochs, --ae-ks
 
 docker compose exec dev pytest -q tests/test_pipeline.py
 docker compose exec -w /workspace/notebooks dev \
   jupyter nbconvert --to notebook --execute --inplace 01_thin_e2e.ipynb
+# the notebook reads data/processed/ by default; HEISENBIG_RUN=point2025-293.6K (or quick) picks another run
+docker compose exec -w /workspace/notebooks dev \
+  jupyter nbconvert --to notebook --execute --inplace 02_endf_vs_point2025.ipynb   # needs both full AE runs
 ```
 
 The script runs inside the dev container; it calls `docker compose exec` for you when started on the host.
@@ -78,7 +86,24 @@ The AE plateaus at a median of about 0.21 for every k ∈ {8…64}, so the selec
 
 **Better reconstruction does not yet mean a smaller k∞ bias.** The nominal k∞ is 0.664 from the original curves, 0.702 from PCA and 0.603 from the AE. The AE underestimates the flux-weighted U-238 fission and capture (−18 % / −10 %). PCA's smaller bias comes partly from its errors cancelling. Weighting the AE loss by flux importance is a natural next step.
 
+### Dense data: POINT2025 (`--source point`)
+
+NNDC's POINT2025 is the same ENDF/B-VIII.1 evaluation with the resonances reconstructed into pointwise σ(E) and Doppler-broadened (here 293.6 K). Stage 1 reads it unchanged: same Spark job, same long schema, with `source='point'` and the real temperature. Stage 2 bin-averages each curve onto the grid instead of point-sampling it, which would alias the narrow resonances. **Full comparison: [docs/endf_vs_point2025.md](docs/endf_vs_point2025.md)** (notebook `02_endf_vs_point2025.ipynb`).
+
+| Full run, 558 materials | ENDF MF=3 | POINT2025 293.6 K |
+|---|---|---|
+| long rows (stage 1) / exact zeros on grid | 0.54 M / 49.5 % | **21.0 M** / 0.1 % |
+| wide matrix | 1758 × 2000 | 1758 × 20000 |
+| held-out median rel. L2: PCA k=32 / AE k=8 | 0.60 / **0.21** | **0.24** / 0.34 |
+| nominal k∞: original / PCA k=64 / AE k=8 | 0.664 / 0.702 / 0.603 | **1.005** / 1.538 / 1.751 |
+| MC std of k∞: full / anchored PCA / anchored AE | 0.0040 / 0.0042 / 0.0041 | 0.0042 / 0.0052 / 0.0066 |
+
+- **The AE's advantage disappears on dense data.** It was built for MF=3's exact-zero cliffs, which are gone. On POINT2025, PCA is as good or better and trains in under a second, while the AE sweep takes 36 min.
+- **Both compressors lose the U-238 capture resonances** (⟨σc⟩ 6.94 b → 1.94 b with PCA, 0.87 b with the AE). Averaging log σ yields a geometric mean, far below ∫σ dE. That is why k∞ from reconstructed curves is +50–75 % too high.
+- **`--latent-anchor`** centres latent MC on the original curves, so the latent space only supplies the perturbation directions. Its mean matches the original nominal within 0.0003 on both datasets.
+- k∞ is an infinite-dilution proxy: it has no resonance self-shielding and uses an analytic flux.
+
 **Limitations of this version**
-- **Absolute k∞ is not physical yet.** ENDF MF=3 holds only a background in the resolved resonance region. U-235 fission and capture are exactly zero below 2.24 keV, so thermal fission is missing entirely. Dense pointwise data (POINT2025 or ACE) will replace MF=3 later.
+- **With `--source endf`, absolute k∞ is not physical.** ENDF MF=3 holds only a background in the resolved resonance region. U-235 fission and capture are exactly zero below 2.24 keV, so thermal fission is missing entirely. Use `--source point` for the resonances.
 - **ν̄** is read from ENDF MF=1/MT=452 for U-235 and U-238. The constants 2.43 and 2.8 are only used if that read fails; they are not used in the current runs.
 - **The flux spectrum is an analytic shape**, not a transport solution. Details and the decisions log are in [AGENTS.md](AGENTS.md) §8.
