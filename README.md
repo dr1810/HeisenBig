@@ -88,7 +88,7 @@ The AE plateaus at a median of about 0.21 for every k ∈ {8…64}, so the selec
 
 ### Dense data: POINT2025 (`--source point`)
 
-NNDC's POINT2025 is the same ENDF/B-VIII.1 evaluation with the resonances reconstructed into pointwise σ(E) and Doppler-broadened (here 293.6 K). Stage 1 reads it unchanged: same Spark job, same long schema, with `source='point'` and the real temperature. Stage 2 bin-averages each curve onto the grid instead of point-sampling it, which would alias the narrow resonances. **Full comparison: [docs/endf_vs_point2025.md](docs/endf_vs_point2025.md)** (notebook `02_endf_vs_point2025.ipynb`).
+NNDC's POINT2025 is the same ENDF/B-VIII.1 evaluation with the resonances reconstructed into pointwise σ(E) and Doppler-broadened (here 293.6 K). Stage 1 reads it unchanged: same Spark job, same long schema, with `source='point'` and the real temperature. Stage 2 bin-averages each curve onto the grid instead of point-sampling it, which would alias the narrow resonances. **Full comparison: [docs/endf_vs_point2025.md](docs/endf_vs_point2025.md)** (notebook `02_endf_vs_point2025.ipynb`). A report- and slide-ready write-up of all experiments, including the resonance-window test, is in **[docs/experiments_report.md](docs/experiments_report.md)**.
 
 | Full run, 558 materials | ENDF MF=3 | POINT2025 293.6 K |
 |---|---|---|

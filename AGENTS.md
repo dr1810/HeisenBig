@@ -33,7 +33,8 @@ docker/                ← Dockerfile, pinned requirements, HDFS image/config
 scripts/               ← download_endf.sh, download_point2025.sh, download_ace_sample.sh;
                          run_thin_e2e.sh (pipeline entry point)
 notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (stage 4 analysis),
-                         02_endf_vs_point2025 (MF=3 vs POINT2025 comparison)
+                         02_endf_vs_point2025 (MF=3 vs POINT2025 comparison),
+                         03_rrr_linear (resonance-window transform experiment)
 src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in container)
   spark.py             ← get_spark(hdfs=...) SparkSession factory
   etl.py               ← stage 1: ENDF files → long Parquet (Spark, one task per file)
@@ -43,7 +44,8 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   uq.py                ← stage 3: k_inf figure of merit, reference flux, Spark MC (latent vs full)
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline)
-docs/                  ← longer notes, e.g. endf_vs_point2025.md (data/compressor comparison)
+docs/                  ← longer notes: endf_vs_point2025.md (lab notes), experiments_report.md
+                         (report/slide-ready summary of all experiments), figures/ (PNGs it embeds)
 data/                  ← git-ignored. raw/, processed/, downloads/
 ```
 
@@ -334,3 +336,15 @@ Decisions (dense data, branch `feat/point2025`, 2026-12-07):
 - **Torch MC concurrency**: latent methods with a torch model use ≤ `torch_partitions` (4)
   Spark partitions. At N=20000, 10 concurrent workers each holding the AE crashed the JVM
   (12 GB VM). Seeds are per batch, so the results are unchanged.
+
+Decisions (resonance-window experiment, branch `feat/rrr-linear`, 2026-12-08):
+- **Tested a linear transform in the RRR window** (`compress.HybridPCACompressor`: linear σ/s in
+  1 eV–20 keV, log elsewhere, exact log10 s as latent coordinate 0). It removes the integral bias
+  (k=32: U-238 ⟨σc⟩ 7.00 b, k∞ 1.003), but its shape error is worse than log-PCA (L2 0.33 vs 0.24),
+  and its latent MC std is only 19 % of full space (relative changes land in resonance troughs).
+- **Control wins**: `compress.WindowMeanPCACompressor` (log-PCA + exact window mean, decoded
+  window rescaled). It is equal or better on the integral (k=64: collapse 0.005, k∞ 0.997) and
+  best on shape (L2 0.205). The stored integral is the fix, not linearity. This is the preferred
+  direction. It is not wired into the pipeline yet; the experiment lives in `notebooks/03_rrr_linear.ipynb`.
+- Neither reproduces resonance shapes (window L2 0.76–0.97): fine for the one-group k∞ proxy, but
+  not for energy-resolved sensitivities.
