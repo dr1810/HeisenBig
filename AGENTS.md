@@ -44,7 +44,8 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   uq.py                ← stage 3: k_inf figure of merit, reference flux, Spark MC (latent vs full)
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline)
-docs/                  ← longer notes, e.g. endf_vs_point2025.md (data/compressor comparison)
+docs/                  ← longer notes: endf_vs_point2025.md (lab notes), experiments_report.md
+                         (report/slide-ready summary of all experiments), figures/ (PNGs it embeds)
 data/                  ← git-ignored. raw/, processed/, downloads/
 ```
 

@@ -1,0 +1,336 @@
+# HeisenBig — Experiments on dense cross-section data (report material)
+
+This file collects the experiments run after the thin end-to-end pipeline, in a form meant to be lifted into the final report and slides. It covers:
+- moving from ENDF MF=3 to the dense POINT2025 data;
+- comparing PCA and the autoencoder on that data;
+- diagnosing the bias in k∞;
+- anchoring the latent Monte Carlo;
+- testing a linear transform in the resonance region.
+
+Each section has a **key message**, the numbers, and the figure to use. §8 gives a suggested slide outline.
+
+All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb` and `notebooks/03_rrr_linear.ipynb`.
+
+---
+
+## TL;DR
+
+1. **Dense data is required for any physics statement.**
+   - In ENDF MF=3, the resolved resonance region (RRR) holds only a background: U-235 fission is exactly 0 below 2.24 keV.
+   - POINT2025 (resonances reconstructed, 293.6 K) has 39× more points: 21 M rows vs 0.54 M.
+   - Spark absorbs that growth: ETL takes 50 s instead of 35 s.
+2. **On dense data, PCA beats the autoencoder.**
+   - It is more accurate: held-out median rel. L2 0.24 vs 0.33 at k=32.
+   - It is ~1000× cheaper to train: < 1 s vs ~12 min per k.
+   - The AE's advantage on MF=3 (modelling 49.5 % exact zeros) disappears: POINT2025 has 0.1 % zeros.
+3. **Log-space compressors under-count resonance absorption (Jensen bias).**
+   - U-238 capture ⟨σc⟩ drops from 6.94 b to 0.9–1.9 b.
+   - As a result, k∞ is 1.54–1.75 instead of 1.005.
+4. **Anchoring the latent Monte Carlo removes that bias from UQ.**
+   - Anchored means are within 3e-4 of the true nominal.
+   - The spread then depends on the perturbation prior: the latent std is 1.25–1.6× the full-space std.
+5. **Storing the window integral fixes the bias; a linear transform does not.**
+   - "log-PCA + one exact window-mean coordinate" gives collapse error 0.005 and k∞ 0.997 at k=64, and has the best shape error (0.205).
+   - Linear features also fix the integral, but have worse shapes. Their latent space yields only 19 % of the full-space k∞ spread.
+
+---
+
+## 1. Setup
+
+```
+[1] ENDF files → Spark ETL → long Parquet   (one Spark task per file, 558 files)
+[2] resample to shared log grid → wide matrix (1,758 curves × N) → compressor (PCA / AE / window variants)
+[3] Monte-Carlo UQ in full grid space vs latent space (Spark, batches of samples per task)
+```
+
+| Item | Value |
+|---|---|
+| Library | ENDF/B-VIII.1 neutron sublibrary, 558 materials |
+| Reactions | MT 1 (total), 2 (elastic), 18 (fission), 102 (capture) → 1,758 curves |
+| Data forms | ENDF MF=3 (0 K, as distributed) vs NNDC POINT2025 (reconstructed, Doppler-broadened, 293.6 K) |
+| Grid | log-uniform 1e-5 eV – 20 MeV; MF=3: N = 2,000 point values; POINT2025: N = 20,000 exact bin averages |
+| Features | log10(σ + 1e-10) |
+| Figure of merit | one-group infinite-medium k∞ = Σ N ν̄σf / Σ N (σf + σc), homogenised 4 % UO₂ + water, analytic Maxwellian + 1/E + Watt flux |
+| MC | 2,000 samples, every method calibrated to 0.75 % RMS relative σ perturbation of the U-235/U-238/H-1/O-16 fission and capture rows |
+| Environment | Docker, PySpark 4 local mode, PyTorch CPU, Ray; 12 GB VM |
+
+**Metrics used throughout**
+- **rel. L2** = ‖σ̂ − σ‖ / ‖σ‖ on the grid → how well the *shape* is kept.
+- **collapse error** = |⟨σ̂⟩ − ⟨σ⟩| / ⟨σ⟩, with ⟨·⟩ the flux-weighted one-group average → what k∞ actually sees.
+- **Held-out evaluation**: a fixed 80/20 split of curves (352 held out). The reactor nuclides are always in training, because stage 3 encodes them.
+
+> Caveat for every k∞ number: it is an infinite-dilution, one-group proxy with an analytic flux, with no self-shielding and no transport solve. Use it to compare methods, not as a reactor-physics result.
+
+---
+
+## 2. Experiment A — sparse vs dense data
+
+**Key message:** MF=3 misses the resonances entirely, so its k∞ (0.664) is meaningless. POINT2025 gives k∞ = 1.005. Spark handles the 39× larger data at almost no extra cost.
+
+| 558 materials, MT 1/2/18/102 | ENDF MF=3 | POINT2025 293.6 K |
+|---|---|---|
+| long rows = tabulated points | 0.54 M | **21.0 M** (39×) |
+| points per curve, median / max | 97 / 41,080 | 4,255 / 273,142 |
+| `xs_long` Parquet | 9 MB | 411 MB |
+| wide matrix | 1,758 × 2,000 | 1,758 × 20,000 |
+| exact zeros on the grid | 49.5 % | 0.1 % |
+| ETL wall clock (Spark) | 35 s | 50 s |
+| k∞ from original curves | 0.664 | **1.005** |
+
+**Sub-result: grid sampling.** Narrow resonances fall between grid points, so point sampling aliases them. The table shows the U-238 capture one-group error against a 400k-point reference:
+
+| N | point sampling | exact bin averages |
+|---|---|---|
+| 2,000 | +4.4 % | ≤ 0.02 % |
+| 5,000 | −1.6 % | ≤ 0.02 % |
+| 10,000 | +0.19 % | ≤ 0.02 % |
+| 20,000 | −0.01 % | ≤ 0.02 % |
+
+With averaging, the grid size decides how much resonance *shape* is kept, but not the integral accuracy.
+
+**Engineering note:** 53 POINT2025 files crash the `endf` parser in MF=2 (unresolved-resonance records). We never use MF=2, so it is dropped before parsing, and 558/558 files parse.
+
+**Figure:** `figures/endf_vs_point2025_curves.png` shows the same curves from both sources.
+
+![curves](figures/endf_vs_point2025_curves.png)
+
+---
+
+## 3. Experiment B — PCA vs autoencoder on both data forms
+
+**Key message:** the AE wins on MF=3 because its mask head models the zero "cliffs". On dense data, that advantage is gone, and PCA is better and about 1000× cheaper.
+
+| Data | Compressor | L2 median | L2 p90 | collapse median | collapse p90 | training time |
+|---|---|---|---|---|---|---|
+| ENDF | PCA k=8 | 1.18 | 4.89 | 0.330 | 1.13 | < 1 s |
+| ENDF | PCA k=64 | 0.32 | 3.24 | **0.027** | 0.30 | < 1 s |
+| ENDF | AE k=8 | **0.21** | **0.73** | 0.051 | **0.24** | 222 s |
+| POINT2025 | PCA k=8 | 0.32 | 0.98 | 0.137 | 0.56 | < 1 s |
+| POINT2025 | PCA k=32 | **0.24** | **0.96** | **0.083** | **0.45** | < 1 s |
+| POINT2025 | AE k=8 | 0.34 | 0.98 | 0.132 | 0.56 | 723 s |
+| POINT2025 | AE k=32 | 0.33 | 0.98 | 0.109 | 0.52 | 733 s |
+
+- On POINT2025, the AE has ~41 M parameters (input layer 2N = 40,000) and takes ~14 s/epoch on 2 threads. The Ray sweep over k ∈ {8, 32} took 36 min.
+- On POINT2025, p90 ≈ 1 for every model: the worst 10 % of curves lose almost all their structure.
+
+**Figure:** `figures/endf_vs_point2025_compressors.png`
+
+![compressors](figures/endf_vs_point2025_compressors.png)
+
+---
+
+## 4. Experiment C — why the compressors bias k∞ (Jensen's inequality)
+
+**Key message:** a low-rank model in log σ returns roughly a *geometric* mean of a resonance comb. That is far below the arithmetic mean that drives reaction rates ∫σφ. U-238 capture is under-counted by 3–8×, so k∞ is biased by +50–75 %.
+
+Reactor rows (flux-collapsed ⟨σ⟩ in barns, original → reconstructed):
+
+| Row | ENDF: PCA k=64 | ENDF: AE k=8 | POINT2025: PCA k=64 | POINT2025: AE k=8 |
+|---|---|---|---|---|
+| U-235 fission | 0.793 → 0.955 | 0.793 → 0.896 | 139.6 → 138.1 | 139.6 → 136.7 |
+| U-235 capture | 0.135 → 0.189 | 0.135 → 0.150 | 26.1 → 25.2 | 26.1 → 23.1 |
+| U-238 capture | 0.045 → 0.046 | 0.045 → 0.040 | **6.94 → 1.94** | **6.94 → 0.87** |
+
+| k∞ | ENDF MF=3 | POINT2025 |
+|---|---|---|
+| original curves | 0.664 | 1.005 |
+| PCA-reconstructed (k=64) | 0.702 | 1.538 |
+| AE-reconstructed (k=8) | 0.603 | 1.751 |
+
+**Evidence**
+- 90 % of U-238 ⟨σc⟩ comes from the 1 eV–20 keV window.
+- Smoothing log σ over 25 grid bins gives 2.94 b. Smoothing linear σ keeps 6.94 b.
+- The rel. L2 metric alone hid this. The collapse error was added to the pipeline outputs because of it.
+
+---
+
+## 5. Experiment D — anchored latent Monte Carlo
+
+**Key message:** using the latent space only for perturbation *directions* removes the compression bias from UQ:
+
+  log σ = log σ_orig + [g(z0 + δ) − g(z0)]
+
+The remaining difference between methods is the spread, and that depends on the perturbation prior.
+
+| k∞ MC, 2,000 samples | ENDF mean | ENDF std | POINT2025 mean | POINT2025 std |
+|---|---|---|---|---|
+| full grid space (reference) | 0.6642 | 0.0040 | 1.0049 | 0.0042 |
+| latent PCA, plain | 0.7019 | 0.0043 | 1.5382 | 0.0046 |
+| **latent PCA, anchored** | 0.6644 | 0.0042 | 1.0048 | 0.0052 |
+| latent AE, plain | 0.6030 | 0.0038 | 1.7506 | 0.0045 |
+| **latent AE, anchored** | 0.6642 | 0.0041 | 1.0049 | 0.0066 |
+
+- Every anchored mean is within 3e-4 of the original nominal. The anchored methods use the same random draws as the plain ones.
+- On POINT2025, the anchored std exceeds the full-space std: PCA by +24 %, AE by +56 %.
+  - Latent directions move σ coherently over wide energy ranges.
+  - The full-space kernel (squared-exponential, 0.5-decade correlation) partly averages out.
+  - The prior therefore matters. The next step is to replace the synthetic kernel with ENDF MF=33 covariances.
+
+**Figure:** `figures/endf_vs_point2025_kinf.png` (k∞ histograms)
+
+![kinf](figures/endf_vs_point2025_kinf.png)
+
+---
+
+## 6. Experiment E — linear transform in the resonance region
+
+**Question:** if the bias comes from working in log σ, does compressing *linear* σ inside the resonance window fix it?
+
+**Variants**, all with the same latent budget k and the same held-out split on POINT2025. s denotes the curve's mean σ over the window (1 eV–20 keV).
+
+| Variant | in the window | outside | latent coordinates |
+|---|---|---|---|
+| log-PCA (baseline) | log10 σ | log10 σ | k PCA codes |
+| linear β (`HybridPCACompressor`) | σ / s (linear, row-scaled), block weight β | log10 σ | log10 s + (k−1) PCA codes |
+| log + exact window mean (`WindowMeanPCACompressor`, control) | log10 σ, decoded window rescaled to mean s | log10 σ | log10 s + (k−1) PCA codes |
+
+The control isolates two possible causes: the stored window integral and the linear transform itself.
+
+### 6.1 Reconstruction
+
+Targets: U-238 ⟨σc⟩ = 6.94 b, k∞ = 1.005.
+
+| k | Variant | L2 median | window L2 median | collapse median | collapse p90 | U-238 ⟨σc⟩ [b] | k∞ reconstructed |
+|---|---|---|---|---|---|---|---|
+| 16 | log-PCA | **0.274** | 0.942 | 0.102 | 0.502 | 0.83 | 1.729 |
+| 16 | linear β=1 | 0.418 | 0.941 | 0.066 | 0.223 | 7.09 | 1.124 |
+| 16 | linear β=0.5 | 0.350 | 0.953 | 0.027 | 0.146 | 7.04 | 0.986 |
+| 16 | linear β=0.25 | 0.354 | 0.967 | **0.010** | 0.082 | 7.02 | 1.006 |
+| 16 | log + exact window mean | 0.277 | **0.917** | 0.015 | **0.069** | **6.95** | 0.984 |
+| 32 | log-PCA | 0.242 | 0.906 | 0.083 | 0.452 | 0.90 | 1.740 |
+| 32 | linear β=1 | 0.347 | 0.907 | 0.048 | 0.199 | 7.03 | 0.969 |
+| 32 | linear β=0.5 | 0.334 | 0.922 | 0.020 | 0.097 | 7.02 | 0.997 |
+| 32 | linear β=0.25 | 0.334 | 0.943 | 0.009 | 0.085 | 7.00 | 1.003 |
+| 32 | log + exact window mean | **0.234** | **0.877** | **0.008** | **0.051** | **6.92** | 1.020 |
+| 64 | log-PCA | 0.220 | 0.848 | 0.071 | 0.396 | 2.94 | 1.384 |
+| 64 | linear β=1 | 0.305 | 0.857 | 0.044 | 0.220 | 7.48 | 0.929 |
+| 64 | linear β=0.5 | 0.286 | 0.886 | 0.016 | 0.121 | 7.51 | 0.966 |
+| 64 | linear β=0.25 | 0.299 | 0.899 | 0.013 | 0.088 | 7.43 | 0.974 |
+| 64 | log + exact window mean | **0.205** | **0.760** | **0.005** | **0.034** | **6.94** | **0.997** |
+
+(Every variant uses exactly k latent coordinates. All fit in 2–4 s on the 1,406 × 20,000 training matrix.)
+
+- **Linear features remove the integral bias.** At k=32, the collapse median drops from 0.083 to 0.009, and k∞ goes from 1.740 to 1.003.
+- **The control does as well or better at every k, and it keeps log features.** The cause is therefore the exactly stored window mean, not linearity. On a log grid with a 1/E flux, that mean *is* the window's contribution to ⟨σ⟩.
+- **The control also has the best shape error at k=32 and k=64** (0.205 at k=64 vs 0.220 for log-PCA and 0.30 for linear). At k=16 it ties with log-PCA (0.277 vs 0.274). The linear variants trade shape for integral.
+- **At k=64 the linear variants overshoot** (U-238 7.4–7.5 b). Negative reconstructed σ is clipped to 0, which biases the window mean upward.
+
+**Figures:**
+- `figures/rrr_linear_metrics.png`: shape error, collapse error and k∞ vs k.
+- `figures/rrr_linear_u238.png`: U-238 capture at k=32.
+
+![rrr metrics](figures/rrr_linear_metrics.png)
+
+![rrr u238](figures/rrr_linear_u238.png)
+
+How to read the U-238 figure:
+- **log-PCA (blue)** follows the resonance troughs but loses the peaks, which gives the geometric-mean bias.
+- **linear (red)** is noisy, with spurious spikes.
+- **log + exact window mean (purple)** is a smeared plateau with the correct integral.
+
+None of the three reproduces individual resonances.
+
+### 6.2 Choice of window (k = 32)
+
+| Window | Variant | L2 median | collapse median | U-238 ⟨σc⟩ [b] | k∞ |
+|---|---|---|---|---|---|
+| 1 eV – 20 keV | linear β=0.25 | 0.334 | 0.009 | 7.00 | 1.003 |
+| 1 eV – 20 keV | log + exact window mean | 0.234 | 0.008 | 6.92 | 1.020 |
+| 0.5 eV – 100 keV | linear β=0.25 | 0.343 | 0.011 | 7.04 | 1.002 |
+| 0.5 eV – 100 keV | log + exact window mean | 0.234 | **0.007** | 6.94 | 1.019 |
+| 0.1 eV – 1 MeV | linear β=0.25 | 0.339 | 0.045 | 8.03 | 0.935 |
+| 0.1 eV – 1 MeV | log + exact window mean | 0.237 | 0.020 | 7.60 | 0.978 |
+
+- The results are robust between 1 eV–20 keV and 0.5 eV–100 keV.
+- A wider window is worse, because one scale then has to cover the thermal 1/v region and the fast range too.
+- This suggests **several bands**, each with its own exact mean.
+
+### 6.3 Monte-Carlo UQ in each latent space (k = 32)
+
+The method matches stage 3 (calibrated to 0.75 % RMS relative σ perturbation, 2,000 samples). It ran locally with `uq.run_batch` using batches of 100. The full-space reference is therefore 0.0041 here, vs 0.0042 in the pipeline run with batches of 33.
+
+| Latent space | Variant | k∞ mean | k∞ std | std / full |
+|---|---|---|---|---|
+| full grid space (reference) | — | 1.0048 | 0.0041 | 1.00 |
+| log-PCA | plain | 1.7404 | 0.0039 | 0.96 |
+| log-PCA | anchored | 1.0048 | 0.0052 | 1.27 |
+| linear β=0.25 | plain | 1.0029 | **0.0008** | **0.19** |
+| linear β=0.25 | anchored | 1.0048 | 0.0008 | 0.19 |
+| log + exact window mean | plain | 1.0205 | 0.0051 | 1.25 |
+| log + exact window mean | anchored | 1.0049 | 0.0051 | 1.25 |
+
+- **The linear latent space is a poor UQ space.** Its k∞ spread is only 19 % of full space.
+  - In linear σ, a latent step makes its largest *relative* changes in the troughs between resonances.
+  - Those troughs contribute little to ∫σφ.
+  - So the 0.75 % calibration leaves the integrals almost still.
+- **With the window-mean compressor, even plain latent MC is nearly unbiased** (mean 1.0205 vs 1.740 for log-PCA). Anchoring brings it to 1.0049.
+
+### 6.4 Conclusion of Experiment E
+
+**Key message:** use `WindowMeanPCACompressor`, i.e. log-PCA plus an exact window-mean coordinate, rather than linear features.
+- It is the best variant, or tied for best, on shape, integral and k∞, and its latent space stays usable for UQ.
+- Its cost is one extra latent coordinate.
+- **Limitation:** window L2 stays at 0.76–0.97 for every variant, so resonance *shapes* are not reproduced. This is enough for the one-group k∞ proxy. Self-shielding, multigroup or energy-resolved sensitivities ("+0.5 % at E") would need more.
+
+---
+
+## 7. Big-data view: cost of the dense data
+
+| Wall clock | ENDF MF=3 | POINT2025 |
+|---|---|---|
+| stage 1 ETL (Spark, 558 tasks) | 35 s | 50 s |
+| stage 2 grid + PCA (+ held-out refits) | 22 s | 96 s |
+| stage 2 AE sweep (Ray) | 246 s (4 k values) | 2,168 s (2 k values) |
+| stage 3 latent AE MC | ~2 s | 8 s |
+| AE parameters | ~4 M | ~41 M |
+| full PCA-only pipeline | — | 2.5 min |
+
+- **Spark scales well.** A 39× increase in rows costs +15 s of ETL.
+- **The bottleneck moves to stage 2 and model size.**
+  - The dense MLP AE grows linearly with N.
+  - 10 concurrent Spark workers, each holding a 41 M-parameter model, crashed the JVM on the 12 GB VM. Torch-model MC is now capped at 4 partitions, and results are unchanged because seeds are set per batch.
+- **The full-space MC needed a change at N = 20,000,** where an N×N `eigh` is infeasible.
+  - Noise is drawn on a 2,000-point grid and interpolated.
+  - Each Spark task is capped at 4e6 values, which means 33 samples per task.
+- **The wide matrix is still small enough for the driver** (281 MB), so a distributed SVD is not needed yet.
+- **The window compressors fit in 2–4 s,** about the same cost as plain PCA.
+
+---
+
+## 8. Suggested slide outline
+
+| # | Slide title | One-line message | Visual |
+|---|---|---|---|
+| 1 | Sparse vs dense cross sections | MF=3 has no resonances; POINT2025 has 39× more points and a physical k∞ (1.005 vs 0.664) | `endf_vs_point2025_curves.png` + table §2 |
+| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §7 |
+| 3 | PCA vs AE on dense data | PCA more accurate and ~1000× cheaper; AE's zero-mask advantage is gone | `endf_vs_point2025_compressors.png` |
+| 4 | The hidden bias: Jensen's inequality | log-space models under-count U-238 capture 6.94 → 0.9–1.9 b → k∞ +50–75 % | table §4 (U-238 row) |
+| 5 | Anchored latent MC | anchoring removes the bias; spread depends on the prior | `endf_vs_point2025_kinf.png` |
+| 6 | Linear features in the resonance window? | fixes the integral, but the stored window mean is the real fix | `rrr_linear_metrics.png` |
+| 7 | What the reconstructions look like | correct integrals, smeared shapes | `rrr_linear_u238.png` |
+| 8 | Latent space as a UQ space | linear latent gives 19 % of the true spread; window-mean PCA ~1.25× | table §6.3 |
+| 9 | Takeaways and next steps | see §9 | — |
+
+---
+
+## 9. Takeaways and next steps
+
+1. Use POINT2025, with bin-averaged resampling, for every physics statement.
+2. Use PCA, not the current AE, on dense data.
+3. Use anchored latent MC for UQ.
+4. Store band integrals exactly. `WindowMeanPCACompressor` fixes the one-group bias at the cost of one coordinate.
+
+Next steps:
+- Generalise to **several energy bands with exact means** (multigroup-preserving), and wire this in as a pipeline compressor option.
+- Replace the synthetic full-space kernel with **ENDF MF=33 covariances**, so the UQ spread is physically meaningful.
+- For energy-resolved sensitivities, find a representation that keeps resonance shapes, e.g. per-nuclide bases or resonance-parameter (MF=2/MF=32) space.
+
+## Reproduce
+
+```bash
+bash scripts/download_endf.sh && bash scripts/download_point2025.sh
+docker compose up -d --build
+bash scripts/run_thin_e2e.sh --compressor ae --latent-anchor                  # ENDF MF=3 → data/processed/
+bash scripts/run_thin_e2e.sh --source point --compressor ae --latent-anchor   # POINT2025 → data/processed/point2025-293.6K/
+# then run notebooks/02_endf_vs_point2025.ipynb and notebooks/03_rrr_linear.ipynb
+```

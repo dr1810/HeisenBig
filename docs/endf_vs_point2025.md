@@ -1,6 +1,6 @@
 # ENDF MF=3 vs POINT2025: data, compressors and UQ
 
-The same ENDF/B-VIII.1 evaluation in two forms, run through the same pipeline. All numbers come from the two full runs below. The tables and figures are reproduced by `notebooks/02_endf_vs_point2025.ipynb`, and the figures are saved to `data/processed/figures/endf_vs_point2025_*.png`.
+The same ENDF/B-VIII.1 evaluation in two forms, run through the same pipeline. All numbers come from the two full runs below. The tables and figures are reproduced by `notebooks/02_endf_vs_point2025.ipynb`, and the figures are saved to `data/processed/figures/endf_vs_point2025_*.png` (copies used by the report: `docs/figures/`). For a report/slide-ready version of all experiments, see [`experiments_report.md`](experiments_report.md).
 
 ```bash
 bash scripts/run_thin_e2e.sh --compressor ae --latent-anchor                  # ENDF MF=3  → data/processed/
