@@ -109,13 +109,20 @@ NNDC's POINT2025 is the same ENDF/B-VIII.1 evaluation with the resonances recons
 docker compose exec dev python -m heisenbig.pipeline --source point --compressor ae --uq-only --prior mf33
 ```
 
-On POINT2025, the k∞ uncertainty is ≈ 750 pcm (first order 0.752 %, MC 0.756 %). It is driven by U-238 capture (52 % of the variance), U-235 ν̄ (34 %) and U-235 fission (13 %). Every method shares the same draws, so each latent space is compared sample by sample: PCA k=64 follows the full-space Δk (corr 0.94, slope 1.00), while the AE does not (corr 0.38). Details: [docs/experiments_report.md](docs/experiments_report.md) §7, `notebooks/04_mf33_prior.ipynb`.
+On POINT2025, the k∞ uncertainty is ≈ 750 pcm (first order 0.752 %, MC 0.752 %). It is driven by U-238 capture (52 % of the variance), U-235 ν̄ (34 %) and U-235 fission (13 %). Every method shares the same draws, so each latent space is compared sample by sample: PCA k=64 follows the full-space Δk (corr 0.94, slope 1.00), while the AE does not (corr 0.37). Details: [docs/experiments_report.md](docs/experiments_report.md) §7, `notebooks/04_mf33_prior.ipynb`.
 
 **Shape-sensitive figure of merit (`--fom shielded`).** The infinite-dilution k∞ only sees curve integrals. `--fom shielded` self-shields the flux with the narrow-resonance approximation (φ ∝ Σ_ref/Σ_t inside resonances), so k∞ depends on resonance shapes. This moves U-238 ⟨σc⟩ from 6.94 to 1.31 b and k∞ from 1.005 to 1.651.
 - **Uncertainty:** with `--prior mf33` it is 490 pcm, dominated by U-235 ν̄ (80 %).
 - **Compressors:** an integral-preserving one that looked exact under infinite dilution is off by 9–33 %.
 
 Details: [docs/experiments_report.md](docs/experiments_report.md) §8, `notebooks/05_shielded_fom.ipynb`.
+
+**Library-wide UQ (`python -m heisenbig.library_uq --run data/processed/point2025-293.6K`).** This tests the project claim on every curve that has an ENDF covariance: 649 curves of 217 nuclides, giving 1,682 uncertain 3-group QoIs. One Spark task per nuclide samples its MF=33 prior and compares full-space propagation with each latent space, paired per sample.
+- **PCA k=64** (312× fewer dimensions than the 20,000-point grid) reproduces 92 % of the QoIs (corr ≥ 0.9, std within ±10 %), held-out curves included.
+- **The AE** reproduces 29 %.
+- **Runtime:** 7 min for all 558 nuclides.
+
+Details: [docs/experiments_report.md](docs/experiments_report.md) §9, `notebooks/06_library_uq.ipynb`.
 
 **Limitations of this version**
 - **With `--source endf`, absolute k∞ is not physical.** ENDF MF=3 holds only a background in the resolved resonance region. U-235 fission and capture are exactly zero below 2.24 keV, so thermal fission is missing entirely. Use `--source point` for the resonances.
