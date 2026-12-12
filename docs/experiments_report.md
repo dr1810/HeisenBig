@@ -9,10 +9,11 @@ This file collects the experiments run after the thin end-to-end pipeline, in a 
 - replacing the synthetic MC prior with the evaluated ENDF covariances (MF=33/MF=31);
 - a figure of merit that sees resonance shapes (narrow-resonance self-shielding);
 - the project claim tested on the whole library: does the latent space carry the evaluated uncertainty of every curve?
+- error bars from repeated seeds and splits.
 
-Each section has a **key message**, the numbers, and the figure to use. §11 gives a suggested slide outline.
+Each section has a **key message**, the numbers, and the figure to use. §12 gives a suggested slide outline.
 
-All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb`, `notebooks/05_shielded_fom.ipynb` and `notebooks/06_library_uq.ipynb`.
+All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb`, `notebooks/05_shielded_fom.ipynb`, `notebooks/06_library_uq.ipynb` and `notebooks/07_error_bars.ipynb`.
 
 ---
 
@@ -47,7 +48,8 @@ All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`
    - PCA with 64 latent dimensions per curve (312× fewer than the grid) reproduces the propagated uncertainty of **92 %** of the QoIs: corr ≥ 0.9 and std within ±10 %.
    - It does equally well on curves it was never fitted on (92 %).
    - The AE (k=8) reproduces 29 %.
-   - The whole job is 558 Spark tasks and takes 7 minutes.
+   - The whole job is 558 Spark tasks and takes 7 minutes (90 s with PCA only).
+   - Over 5 seeds/splits the pass rate is 92.1 ± 0.3 % for PCA and 29.5 ± 0.6 % for the AE (3 seeds). The conclusions do not depend on the seed or split.
 
 ---
 
@@ -533,7 +535,7 @@ New format support was needed for the library:
 | PCA latent (k=64), same curves | 41,536 | **312×** |
 | AE latent (k=8), same curves | 5,192 | 2,500× (but fails) |
 
-- **Wall clock: 420 s** for all 558 nuclides, 300 samples and 3 compressors on the 12 GB Docker VM.
+- **Wall clock: 420 s** for all 558 nuclides, 300 samples and 3 compressors on the 12 GB Docker VM. PCA only, at 16-way concurrency, takes **90 s**.
   - The AE limits the job to 4 concurrent tasks (memory).
   - A PCA-only run takes 34 s for 8 nuclides at 16-way concurrency.
 - **Per-nuclide task time** (prior build + 300 samples × 3 compressors): the median is 5.9 s and the largest is Fe-56 at 18 s. That is 1,421 task-seconds in total, so 4-way concurrency gives the 420 s wall clock (~85 % parallel efficiency).
@@ -541,7 +543,45 @@ New format support was needed for the library:
 
 ---
 
-## 10. Big-data view: cost of the dense data
+## 10. Experiment I — error bars
+
+Every result above came from one MC seed and one train/held-out split. `notebooks/07_error_bars.ipynb` repeats the headline numbers:
+- **Library pass rates:** 5 runs for PCA, each with a new MC seed *and* a new split (`pca_split` is refitted each time); 3 MC seeds for the AE. Retraining the AE per split costs ~12 min per k, so its split stays fixed.
+- **Held-out compressor metrics:** 5 splits.
+- **Reactor MC:** bootstrap 95 % confidence intervals from the 2,000 stored paired samples.
+
+**Library pass rates** (mean ± std over runs, %):
+
+| | runs | reproduced | thermal | resonance | fast | train curves | held-out curves |
+|---|---|---|---|---|---|---|---|
+| PCA k=64 (refit per split) | 5 | **92.1 ± 0.3** | 95.2 ± 0.6 | 83.7 ± 0.5 | 97.9 ± 0.5 | 92.1 ± 0.2 | 92.2 ± 2.0 |
+| AE k=8 | 3 | **29.5 ± 0.6** | 36.4 ± 0.8 | 37.9 ± 0.6 | 17.1 ± 0.8 | 30.1 ± 0.7 | 27.0 ± 1.1 |
+
+**Held-out compressor metrics** (5 splits, mean ± std):
+
+| | L2 median | collapse median | k∞ error, dilute | k∞ error, shielded |
+|---|---|---|---|---|
+| log-PCA k=64 | 0.257 ± 0.057 | 0.062 ± 0.006 | +37.2 ± 3.5 % | −5.7 ± 0.9 % |
+| window-mean PCA k=64 | 0.246 ± 0.057 | 0.005 ± 0.001 | −0.2 ± 0.3 % | −10.1 ± 1.9 % |
+
+**Reactor k∞ MC** (bootstrap 95 % CI):
+
+| Run | full rel. std | PCA corr | PCA std ratio | AE corr | AE std ratio |
+|---|---|---|---|---|---|
+| dilute, σ+ν̄ | 0.752 % [0.731, 0.775] | 0.943 [0.939, 0.948] | 1.058 [1.042, 1.072] | 0.37 [0.33, 0.41] | 2.55 [2.44, 2.65] |
+| dilute, σ only | 0.602 % [0.583, 0.620] | 0.917 [0.910, 0.924] | 1.064 [1.046, 1.082] | 0.27 [0.23, 0.31] | 3.06 [2.93, 3.18] |
+| shielded, σ+ν̄ | 0.481 % [0.466, 0.495] | 0.998 [0.998, 0.999] | 1.005 [1.002, 1.007] | 0.89 [0.88, 0.90] | 1.12 [1.10, 1.14] |
+| shielded, σ only | 0.215 % [0.209, 0.221] | 0.992 [0.991, 0.993] | 1.012 [1.006, 1.017] | 0.65 [0.62, 0.68] | 1.44 [1.39, 1.48] |
+
+**Key message:** every conclusion survives the repeats.
+- The PCA vs AE gap in pass rate (62 points) is about 100× the run-to-run spread.
+- The dilute-vs-shielded change in k∞ uncertainty (752 vs 481 pcm) is far outside the CIs.
+- The held-out split moves the shape error (L2) the most, ±0.06. Compare compressors on the *same* split, as all tables here do.
+- **One honest limit:** the AE was trained on one split only. Its numbers carry no split-to-split error bar.
+
+---
+
+## 11. Big-data view: cost of the dense data
 
 | Wall clock | ENDF MF=3 | POINT2025 |
 |---|---|---|
@@ -564,12 +604,12 @@ New format support was needed for the library:
 
 ---
 
-## 11. Suggested slide outline
+## 12. Suggested slide outline
 
 | # | Slide title | One-line message | Visual |
 |---|---|---|---|
 | 1 | Sparse vs dense cross sections | MF=3 has no resonances; POINT2025 has 39× more points and a physical k∞ (1.005 vs 0.664) | `endf_vs_point2025_curves.png` + table §2 |
-| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §10 |
+| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §11 |
 | 3 | PCA vs AE on dense data | PCA more accurate and ~1000× cheaper; AE's zero-mask advantage is gone | `endf_vs_point2025_compressors.png` |
 | 4 | The hidden bias: Jensen's inequality | log-space models under-count U-238 capture 6.94 → 0.9–1.9 b → k∞ +50–75 % | table §4 (U-238 row) |
 | 5 | Anchored latent MC | anchoring removes the bias; spread depends on the prior | `endf_vs_point2025_kinf.png` |
@@ -582,11 +622,12 @@ New format support was needed for the library:
 | 12 | Uncertainty, done right | 490 pcm, U-235 ν̄ 80 %; infinite dilution overstated it 1.5× and ranked U-238 capture first | `shielded_contributions.png` |
 | 13 | The claim, library-wide | PCA k=64 (312× smaller) reproduces the evaluated uncertainty of 92 % of 1,682 QoIs, held-out curves included; AE 29 % | `library_pass.png` + table §9.2 |
 | 14 | Where it fails, and what it cost | resonance group and < 1 % QoIs; 558 Spark tasks in 7 min | `library_corr_ratio.png` + table §9.3 |
-| 15 | Takeaways and next steps | see §12 | — |
+| 15 | Are these numbers stable? | 5 seeds/splits: PCA 92.1 ± 0.3 %, AE 29.5 ± 0.6 %; bootstrap CIs on all k∞ results | tables §10 |
+| 16 | Takeaways and next steps | see §13 | — |
 
 ---
 
-## 12. Takeaways and next steps
+## 13. Takeaways and next steps
 
 1. Use POINT2025, with bin-averaged resampling, for every physics statement.
 2. Use PCA, not the current AE, on dense data.
@@ -599,7 +640,7 @@ New format support was needed for the library:
 Next steps:
 - Generalise to **several energy bands with exact means** (multigroup-preserving), and wire this in as a pipeline compressor option.
 - **Compress resonance shapes, not only integrals.** Under the shielded FOM, no current compressor is within 5 % for the right reason. The same weakness causes most of the 8 % library failures.
-- **Repeat runs** (seeds, splits) to put error bars on the pass rates.
+- **AE split repeats** (~12 min per k per split) would complete the error bars. Every other headline number now has one.
 - For energy-resolved sensitivities, find a representation that keeps resonance shapes, e.g. per-nuclide bases or resonance-parameter (MF=2/MF=32) space.
 
 ## Reproduce
@@ -613,5 +654,6 @@ docker compose exec dev python -m heisenbig.pipeline --source point --compressor
 docker compose exec dev python -m heisenbig.pipeline --source point --compressor ae --uq-only --prior mf33 --prior-no-nubar
 # the same three stage-3 runs again with --fom shielded (synthetic, mf33, mf33 --prior-no-nubar)
 docker compose exec dev python -m heisenbig.library_uq --run data/processed/point2025-293.6K --n-samples 300 --compressors pca pca_split ae
-# then run notebooks 02_endf_vs_point2025, 03_rrr_linear, 04_mf33_prior, 05_shielded_fom and 06_library_uq
+# repeats: see the commands at the top of notebooks/07_error_bars.ipynb
+# then run notebooks 02_endf_vs_point2025, 03_rrr_linear, 04_mf33_prior, 05_shielded_fom, 06_library_uq and 07_error_bars
 ```

@@ -37,7 +37,8 @@ notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (sta
                          03_rrr_linear (resonance-window transform experiment),
                          04_mf33_prior (ENDF covariances as the MC prior),
                          05_shielded_fom (NR self-shielded k∞, a shape-sensitive FOM),
-                         06_library_uq (the project claim tested on the whole library)
+                         06_library_uq (the project claim tested on the whole library),
+                         07_error_bars (repeats over seeds/splits, bootstrap CIs)
 src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in container)
   spark.py             ← get_spark(hdfs=...) SparkSession factory
   etl.py               ← stage 1: ENDF files → long Parquet (Spark, one task per file)
@@ -243,7 +244,7 @@ Open:
   (⟨σc⟩ 6.94 b → 1.94 / 0.87 b). Cause: log-space models return ~10^mean(log σ), a geometric
   mean. Candidates: per-nuclide / per-region bases, a linear or variance-stabilised transform in
   the RRR, flux-weighted AE loss. Details: docs/endf_vs_point2025.md.
-- Error bars: library pass rates and compressor metrics come from one seed / one split.
+- Error bars: the AE has no split-to-split repeats (retraining costs ~12 min per k per split).
 - Resonance shapes: under the shielded FOM no compressor is right for the right reason. Window-mean
   PCA is −9 to −33 % in k∞. Log-PCA is ~±5 %, but only by cancellation (U-238 σc −32 to −37 %).
   Candidates: per-nuclide or per-resonance bases, compressing the shielded flux-weighted
@@ -427,4 +428,9 @@ Decisions (library-wide UQ, branch `feat/library-uq`, 2026-12-12):
   - Reproduced: PCA k=64 92.4 % (training-split refit 92.3 %; held-out curves 92.2 %); AE k=8 28.8 %.
   - PCA failures: resonance group (84 % pass) and QoIs with < 1 % uncertainty; mostly inflated std.
   - Wall clock: 420 s for 558 tasks (4 concurrent because of the AE).
+- **Repeats** (`library_uq --seed --split-seed --tag`, notebook 07):
+  - Library pass rate: PCA 92.1 ± 0.3 % (5 seeds and splits), AE 29.5 ± 0.6 % (3 MC seeds, one split).
+  - Held-out L2 varies ±0.06 between splits, so compare compressors on the same split.
+  - Reactor MC conclusions hold within bootstrap 95 % CIs.
+  - A PCA-only library run takes 90 s.
 

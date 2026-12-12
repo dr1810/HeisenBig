@@ -265,6 +265,10 @@ def main(argv=None):
                     help="pca = pipeline model (fit on all rows), pca_split = same k refit on the "
                          "training split only, ae = pipeline autoencoder (training split)")
     ap.add_argument("--nuclides", nargs="*", help="limit to these nuclides (testing)")
+    ap.add_argument("--seed", type=int, default=42, help="MC seed")
+    ap.add_argument("--split-seed", type=int, default=0,
+                    help="train/held-out split for pca_split and the in_train flag (the pipeline AE used 0)")
+    ap.add_argument("--tag", default="", help="suffix for the outputs (library_uq<tag>, library_uq_summary<tag>.json)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         datefmt="%H:%M:%S")
@@ -274,7 +278,10 @@ def main(argv=None):
     wide_uri = rs["uris"]["xs_wide"]
     E = grid.Grid.load(run / "xs_wide_grid.json").energies
     meta, X = grid.load_wide(spark, wide_uri)
-    tr, _ = compress.train_val_split(meta["nuclide"].to_numpy(), force_train=list(uq.DEFAULT_DENSITIES))
+    tr, _ = compress.train_val_split(meta["nuclide"].to_numpy(), seed=a.split_seed,
+                                     force_train=list(uq.DEFAULT_DENSITIES))
+    if "ae" in a.compressors and a.split_seed != 0:
+        log.warning("the pipeline AE was trained on split seed 0; its in_train flags use split %d", a.split_seed)
     in_train = {(n, int(mt)): False for n, mt in zip(meta.nuclide, meta.mt)}
     in_train.update({(meta.nuclide.iloc[i], int(meta.mt.iloc[i])): True for i in tr})
     pca = compress.PCACompressor.load(run / "models" / "pca.joblib")
@@ -290,10 +297,12 @@ def main(argv=None):
         else:
             raise SystemExit(f"unknown compressor {name}")
     del X
-    out_uri = rs["uris"]["xs_wide"].rsplit("/", 1)[0] + "/library_uq"
-    cfg = LibraryUQConfig(n_samples=a.n_samples)
+    out_uri = rs["uris"]["xs_wide"].rsplit("/", 1)[0] + f"/library_uq{a.tag}"
+    cfg = LibraryUQConfig(n_samples=a.n_samples, seed=a.seed)
     s = run_library_uq(spark, wide_uri, E, models, a.cov_dir, in_train, out_uri,
-                       run / "library_uq_summary.json", cfg, nuclides=a.nuclides)
+                       run / f"library_uq_summary{a.tag}.json", cfg, nuclides=a.nuclides)
+    s["split_seed"] = a.split_seed
+    (run / f"library_uq_summary{a.tag}.json").write_text(json.dumps(s, indent=1, default=float))
     print(json.dumps(s, indent=1, default=float))
 
 
