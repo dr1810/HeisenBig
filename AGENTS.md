@@ -36,7 +36,8 @@ notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (sta
                          02_endf_vs_point2025 (MF=3 vs POINT2025 comparison),
                          03_rrr_linear (resonance-window transform experiment),
                          04_mf33_prior (ENDF covariances as the MC prior),
-                         05_shielded_fom (NR self-shielded k∞, a shape-sensitive FOM)
+                         05_shielded_fom (NR self-shielded k∞, a shape-sensitive FOM),
+                         06_library_uq (the project claim tested on the whole library)
 src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in container)
   spark.py             ← get_spark(hdfs=...) SparkSession factory
   etl.py               ← stage 1: ENDF files → long Parquet (Spark, one task per file)
@@ -45,6 +46,7 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   autoencoder.py       ← stage 2b option: masked MLP autoencoder + Ray sweep over k (--compressor ae)
   uq.py                ← stage 3: k_inf figure of merit, reference flux, Spark MC (latent vs full)
   covariance.py        ← stage 3 option: ENDF MF=33/MF=31 covariance prior (--prior mf33), sandwich rule
+  library_uq.py        ← stage 3c: library-wide UQ (every curve's 3-group QoIs, full vs latent, Spark)
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline),
                          test_covariance.py (MF=33 prior)
@@ -241,6 +243,7 @@ Open:
   (⟨σc⟩ 6.94 b → 1.94 / 0.87 b). Cause: log-space models return ~10^mean(log σ), a geometric
   mean. Candidates: per-nuclide / per-region bases, a linear or variance-stabilised transform in
   the RRR, flux-weighted AE loss. Details: docs/endf_vs_point2025.md.
+- Error bars: library pass rates and compressor metrics come from one seed / one split.
 - Resonance shapes: under the shielded FOM no compressor is right for the right reason. Window-mean
   PCA is −9 to −33 % in k∞. Log-PCA is ~±5 %, but only by cancellation (U-238 σc −32 to −37 %).
   Candidates: per-nuclide or per-resonance bases, compressing the shielded flux-weighted
@@ -365,9 +368,12 @@ Decisions (physical MC prior, branch `feat/mf33-prior`, 2026-12-12):
 - **Own parser** for MF=31/33 sections, using endf's record readers: endf 0.1.12 drops the last
   pairs of LB 0–4 records. Supported: LB 1, 2, 5 (LS 0/1), 6; others are skipped with a warning
   (none occur for the reactor rows).
-- **Grids**: each parameter uses the union of all boundaries touching its nuclide (U-235: 717
-  groups, 3,027 in total). Blocks are expanded exactly onto them. PSD repair clips negative
-  eigenvalues (0.19 % of the trace).
+- **Grids**: each parameter uses the union of the boundaries of the blocks it is a side of
+  (reactor prior: 1,763 groups; U-235 σf 688). Blocks are expanded exactly onto them. A per-nuclide
+  union was tried first: it blew O-16 up to 4,761 groups (its 1,585-point MT2 grid applied to every
+  MT). PSD repair clips negative eigenvalues (0.27 % of the trace). A parameter whose own block
+  has > 1 % negative mass is marked invalid and left unperturbed (O-16 and Li-6 MT2: correlations
+  up to 2e6 in ENDF/B-VIII.1).
 - **Sampling** is log-normal: ln m ~ N(−diag Σ/2, Σ), Σ = ln(1 + C), so E[m] = 1 and Cov(m) = C.
   A grid point takes its group's multiplier.
 - **Paired design**: under `mf33`, every method uses the same draws (one seed code).
@@ -377,11 +383,11 @@ Decisions (physical MC prior, branch `feat/mf33-prior`, 2026-12-12):
   - ν̄ is not compressed, so `--prior-no-nubar` gives the fair σ-only comparison.
   - Outputs: `uq_summary_mf33[_xs].json`, `uq/samples_mf33[_xs]`. The synthetic results are kept.
 - **Result (POINT2025)**:
-  - k∞ uncertainty: first order 0.752 %, MC 0.756 % (σ-only: 0.610 / 0.614 %). That is 1.8× the
+  - k∞ uncertainty: first order 0.752 %, MC 0.752 % (σ-only: 0.610 / 0.602 %). That is 1.8× the
     synthetic prior.
   - Variance split: U-238 σc 52 % (mostly resonance region), U-235 ν̄ 34 %, U-235 σf 13 %.
   - PCA k=64 latent: corr 0.92–0.94, slope ≈ 1, std +6 %.
-  - AE k=8 latent: corr 0.30–0.38, std 2.5–3×, so its encoder is unstable under small perturbations.
+  - AE k=8 latent: corr 0.27–0.37, std 2.5–3×, so its encoder is unstable under small perturbations.
 
 Decisions (shape-sensitive FOM, branch `feat/mf33-prior`, 2026-12-12):
 - **`--fom shielded`** (`uq.shielding_factor`): NR self-shielding in the homogenised mixture,
@@ -397,7 +403,28 @@ Decisions (shape-sensitive FOM, branch `feat/mf33-prior`, 2026-12-12):
 - **Output names** get a `_shielded` suffix, so the default (`dilute`) results are kept.
 - **Result (POINT2025)**:
   - k∞ 1.005 → 1.651, U-238 ⟨σc⟩ 6.94 → 1.31 b.
-  - mf33 uncertainty 0.490 % (MC 0.492 %); σ-only 0.217 %.
+  - mf33 uncertainty 0.490 % (MC 0.481 %); σ-only 0.217 %.
   - Variance split: U-235 ν̄ 80 %, U-235 σf 9 %, U-238 σc 5.5 %, H-1 σc 4.7 %.
-  - Paired PCA latent: corr 0.998 / 0.992 (σ+ν̄ / σ only). AE: 0.905 / 0.652.
+  - Paired PCA latent: corr 0.998 / 0.992 (σ+ν̄ / σ only). AE: 0.894 / 0.651.
+
+Decisions (library-wide UQ, branch `feat/library-uq`, 2026-12-12):
+- **Claim under test**: the latent space carries the evaluated uncertainty of every curve, not only
+  one reactor scalar.
+  - QoIs: 3-group flux-weighted σ of all 1,758 curves.
+  - Prior: each nuclide's own MF=33 (cross-MT, no cross-material). 300 paired log-normal draws.
+  - Verdict: *reproduced* = corr ≥ 0.9 and std ratio within ±10 %. QoIs with rel. std < 1e-4 are excluded.
+- **Spark**: `xs_wide` → `groupBy("nuclide").applyInPandas`.
+  - Each task reads its ENDF file, builds the prior, samples and runs the broadcast compressors.
+  - `spark.sql.shuffle.partitions` bounds concurrency: 16, or 4 with the AE.
+  - The config travels as a dict: a dataclass defined in `__main__` (`python -m`) cannot be unpickled by the workers.
+- **`covariance.py` changes for the library**:
+  - LB=8 is implemented (F_k·ΔE_k/ΔE_g).
+  - Group grids are per parameter.
+  - Grossly non-PSD blocks are marked invalid (O-16, Li-6 MT2).
+- **Result (POINT2025 293.6 K)**:
+  - Coverage: 649 curves / 217 nuclides have usable covariances. ENDF/B-VIII.1 has none for 341 materials.
+  - 1,682 uncertain QoIs. Full MC vs sandwich: median 3.7 % (sampling noise).
+  - Reproduced: PCA k=64 92.4 % (training-split refit 92.3 %; held-out curves 92.2 %); AE k=8 28.8 %.
+  - PCA failures: resonance group (84 % pass) and QoIs with < 1 % uncertainty; mostly inflated std.
+  - Wall clock: 420 s for 558 tasks (4 concurrent because of the AE).
 

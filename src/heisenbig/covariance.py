@@ -9,8 +9,8 @@ cross-reaction (U-235 σf–σc) and cross-material (U-235 σf – U-238 σf/σc
 Representation
 --------------
 Each *parameter* p = (nuclide, quantity), quantity ∈ {18, 102, "nu"}, has a group
-structure ``edges[p]``: the union of every energy boundary in any block that touches
-that nuclide. Each source block (row grid × column grid, relative covariance, piecewise
+structure ``edges[p]``: the union of every energy boundary of the blocks p is a side of.
+Each source block (row grid × column grid, relative covariance, piecewise
 constant per group, as in ENDF-6) is expanded onto the target grids exactly. The joint
 relative covariance C over all parameter groups is the sum of all blocks, symmetrised.
 
@@ -24,9 +24,12 @@ Format notes (ENDF-6 manual §33)
 * LB=1: diagonal, F_k is the relative variance on [E_k, E_k+1).  LB=2: fully correlated, f_k f_l.
 * LB=5: LS=1 symmetric (upper triangle, row-wise), LS=0 full (NE−1)² row-major.
 * LB=6: rectangular (NER−1)×(NEC−1) between MT (rows) and MT1 (columns).
+* LB=8: uncorrelated "short-range" variance. Per ENDF-6 it depends on the processing grid:
+  a group of width ΔE_g inside interval k gets the variance F_k · ΔE_k / ΔE_g, with no
+  correlation to any other group.
 * endf 0.1.12 mis-reads LB 0–4 records (drops the last pairs), so sections are parsed
-  here with its record readers. LB 0, 3, 4, 8, 9 do not occur for the reactor nuclides and
-  are skipped with a warning.
+  here with its record readers. LB 0 (absolute covariance), 3, 4 and 9 are skipped with a
+  warning (none occur for the reactor rows; LB 0 occurs in 10 sections of the library).
 * MF=31/MT452 is derived (NC: ν̄_total = ν̄_delayed + ν̄_prompt). Relative covariance of
   ν̄_total is taken as that of ν̄_prompt (MT456). The delayed fraction is < 1.6 %, so its
   contribution to the relative variance is < (0.016 · 5 %)² ≈ 1e-6.
@@ -51,7 +54,8 @@ NU = "nu"
 # parsing
 # ---------------------------------------------------------------------------
 def _parse_section(text: str) -> list[dict]:
-    """MF=31/33 section text → subsections [{MAT1, MT1, blocks: [(row_e, col_e, F)]}]."""
+    """MF=31/33 section text → subsections [{MAT1, MT1, blocks: [(row_e, col_e, F, lb8)]}].
+    For LB=8 blocks F is the vector of interval variances F_k (see module doc)."""
     from endf.records import get_cont_record, get_head_record, get_list_record
 
     f = io.StringIO(text)
@@ -72,7 +76,10 @@ def _parse_section(text: str) -> list[dict]:
                 k = v[: 2 * (npairs - lt)]
                 e, fk = k[0::2], k[1::2][:-1]
                 F = np.diag(fk) if lb == 1 else np.outer(fk, fk)
-                blocks.append((e, e, F))
+                blocks.append((e, e, F, False))
+            elif lb == 8:
+                k = v[: 2 * n2]
+                blocks.append((k[0::2], k[0::2], k[1::2][:-1], True))
             elif lb == 5:
                 ne, ls = n2, l1
                 e, vals = v[:ne], v[ne:]
@@ -83,13 +90,13 @@ def _parse_section(text: str) -> list[dict]:
                     F = F + F.T - np.diag(np.diag(F))
                 else:
                     F = vals.reshape(g, g)
-                blocks.append((e, e, F))
+                blocks.append((e, e, F, False))
             elif lb == 6:
                 ner = n2
                 nec = (nt - 1) // ner
                 er, ec = v[:ner], v[ner:ner + nec]
                 F = v[ner + nec:].reshape(ner - 1, nec - 1)
-                blocks.append((er, ec, F))
+                blocks.append((er, ec, F, False))
             else:
                 skipped.append(lb)
         if skipped:
@@ -111,6 +118,16 @@ def _expand(re_: np.ndarray, ce: np.ndarray, F: np.ndarray, tr: np.ndarray, tc: 
     vr, vc = ir >= 0, ic >= 0
     out[np.ix_(vr, vc)] = F[np.ix_(ir[vr], ic[vc])]
     return out
+
+
+def _expand_lb8(e: np.ndarray, f: np.ndarray, t: np.ndarray) -> np.ndarray:
+    """LB=8 variances on source intervals e → diagonal block on target groups t."""
+    mid = np.sqrt(t[:-1] * t[1:]) if t[0] > 0 else 0.5 * (t[:-1] + t[1:])
+    i = np.searchsorted(e, mid, side="right") - 1
+    ok = (mid > e[0]) & (mid < e[-1])
+    var = np.zeros(len(t) - 1)
+    var[ok] = f[i[ok]] * (e[i[ok] + 1] - e[i[ok]]) / np.diff(t)[ok]
+    return np.diag(var)
 
 
 # ---------------------------------------------------------------------------
@@ -151,9 +168,16 @@ class Prior:
         return out
 
 
-def build_prior(cov_dir: str | Path, rows: list[tuple], nubar_nuclides=("U235", "U238")) -> Prior:
+def build_prior(cov_dir: str | Path, rows: list[tuple], nubar_nuclides=("U235", "U238"),
+                max_neg_frac: float = 0.01) -> Prior:
     """Relative-covariance prior for ``rows`` [(nuclide, mt)] plus ν̄_total of
-    ``nubar_nuclides`` (pass () to leave ν̄ unperturbed)."""
+    ``nubar_nuclides`` (pass () to leave ν̄ unperturbed).
+
+    A parameter whose own diagonal block is far from positive semi-definite (negative
+    eigenvalues > ``max_neg_frac`` of its trace) is marked invalid and left unperturbed
+    (rows and columns zeroed) instead of being "repaired" into something else. Example:
+    ENDF/B-VIII.1 O-16 MT2 has correlations up to 2e6 (negative mass 85 % of the trace).
+    The remaining small violations are removed by clipping negative eigenvalues."""
     from heisenbig.etl import list_endf_files, read_material
 
     params = [(n, int(mt)) for n, mt in rows] + [(n, NU) for n in nubar_nuclides]
@@ -187,28 +211,42 @@ def build_prior(cov_dir: str | Path, rows: list[tuple], nubar_nuclides=("U235", 
     if missing:
         log.warning("no covariance data for %s: left unperturbed", missing)
 
-    # union group structure per nuclide
-    pts: dict[str, set] = {n: set() for n in nuclides}
+    # union group structure per parameter: every boundary of every block it is a side of,
+    # so each block expands exactly onto (edges[row param], edges[col param])
+    pts: dict[tuple, set] = {p: set() for p in params}
     for (p, p1), bl in blocks.items():
-        for re_, ce, _ in bl:
-            pts[p[0]].update(re_.tolist())
-            pts[p1[0]].update(ce.tolist())
-    edges = []
-    for n, _ in params:
-        e = np.array(sorted(pts[n])) if pts[n] else np.array([1e-5, 2e7])
-        edges.append(e)
+        for re_, ce, *_ in bl:
+            pts[p].update(re_.tolist())
+            pts[p1].update(ce.tolist())
+    edges = [np.array(sorted(pts[p])) if pts[p] else np.array([1e-5, 2e7]) for p in params]
 
     prior = Prior(params, edges, np.zeros((1, 1)))
     o = prior.offsets
     C = np.zeros((o[-1], o[-1]))
     for (p, p1), bl in blocks.items():
         i, j = params.index(p), params.index(p1)
-        for re_, ce, F in bl:
-            B = _expand(re_, ce, F, edges[i], edges[j])
+        for re_, ce, F, lb8 in bl:
+            if lb8 and i != j:
+                continue                          # LB=8 only adds variance to its own parameter
+            B = _expand_lb8(re_, F, edges[i]) if lb8 else _expand(re_, ce, F, edges[i], edges[j])
             C[o[i]:o[i + 1], o[j]:o[j + 1]] += B
             if i != j:
                 C[o[j]:o[j + 1], o[i]:o[i + 1]] += B.T
     C = 0.5 * (C + C.T)
+
+    invalid = []
+    for i, p in enumerate(params):
+        B = C[o[i]:o[i + 1], o[i]:o[i + 1]]
+        if not B.any():
+            continue
+        lb = np.linalg.eigvalsh(B)
+        frac = -lb[lb < 0].sum() / max(lb[lb > 0].sum(), 1e-300)
+        if frac > max_neg_frac:
+            invalid.append({"param": f"{p[0]}/{'nu' if p[1] == NU else 'MT%d' % p[1]}", "neg_frac": float(frac)})
+            C[o[i]:o[i + 1], :] = 0.0
+            C[:, o[i]:o[i + 1]] = 0.0
+    if invalid:
+        log.warning("invalid covariance (left unperturbed): %s", invalid)
 
     lam, V = np.linalg.eigh(C)
     neg = lam < 0
@@ -217,6 +255,7 @@ def build_prior(cov_dir: str | Path, rows: list[tuple], nubar_nuclides=("U235", 
         "groups": [len(e) - 1 for e in edges],
         "blocks": sorted(f"{a[0]}/{a[1]}~{b[0]}/{b[1]}" for a, b in blocks),
         "missing": missing,
+        "invalid": invalid,
         "neg_eig_count": int(neg.sum()),
         "neg_eig_frac_of_trace": float(-lam[neg].sum() / max(lam[~neg].sum(), 1e-300)),
     }

@@ -7,11 +7,12 @@ This file collects the experiments run after the thin end-to-end pipeline, in a 
 - anchoring the latent Monte Carlo;
 - testing a linear transform in the resonance region;
 - replacing the synthetic MC prior with the evaluated ENDF covariances (MF=33/MF=31);
-- a figure of merit that sees resonance shapes (narrow-resonance self-shielding).
+- a figure of merit that sees resonance shapes (narrow-resonance self-shielding);
+- the project claim tested on the whole library: does the latent space carry the evaluated uncertainty of every curve?
 
-Each section has a **key message**, the numbers, and the figure to use. §10 gives a suggested slide outline.
+Each section has a **key message**, the numbers, and the figure to use. §11 gives a suggested slide outline.
 
-All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb` and `notebooks/05_shielded_fom.ipynb`.
+All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb`, `notebooks/05_shielded_fom.ipynb` and `notebooks/06_library_uq.ipynb`.
 
 ---
 
@@ -35,12 +36,18 @@ All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`
    - "log-PCA + one exact window-mean coordinate" gives collapse error 0.005 and k∞ 0.997 at k=64, and has the best shape error (0.205).
    - Linear features also fix the integral, but have worse shapes. Their latent space yields only 19 % of the full-space k∞ spread.
 6. **With the evaluated covariances, the UQ result becomes physical: k∞ uncertainty ≈ 750 pcm.**
-   - First-order (sandwich) 0.752 % and Monte Carlo 0.756 % agree.
+   - First-order (sandwich) 0.752 % and Monte Carlo 0.752 % agree.
    - Drivers: U-238 capture 52 % of the variance (mostly in the resonance region), U-235 ν̄ 34 %, U-235 fission 13 %.
-   - The PCA latent space (k=64) follows the physical perturbations sample by sample (corr 0.94, slope 1.00). The AE latent space does not: corr 0.38, and its spread is 2.5× too large.
+   - The PCA latent space (k=64) follows the physical perturbations sample by sample (corr 0.94, slope 1.00). The AE latent space does not: corr 0.37, and its spread is 2.5× too large.
 7. **A figure of merit that sees resonance shapes changes both conclusions.** It uses narrow-resonance (NR) self-shielding.
    - The integral-preserving compressor that looked perfect under infinite dilution (k∞ error < 2 %) is off by 9–33 %. No compressor keeps resonance shapes.
    - Self-shielding removes most U-238 resonance capture (6.94 → 1.31 b). The k∞ uncertainty drops to ≈ 490 pcm, with U-235 ν̄ at 80 % of the variance and U-238 capture at only 5.5 %.
+8. **The project claim holds library-wide for PCA, not for the AE.**
+   - Test set: every curve in ENDF/B-VIII.1 with a usable covariance, i.e. 649 curves of 217 nuclides and 1,682 uncertain 3-group QoIs.
+   - PCA with 64 latent dimensions per curve (312× fewer than the grid) reproduces the propagated uncertainty of **92 %** of the QoIs: corr ≥ 0.9 and std within ±10 %.
+   - It does equally well on curves it was never fitted on (92 %).
+   - The AE (k=8) reproduces 29 %.
+   - The whole job is 558 Spark tasks and takes 7 minutes.
 
 ---
 
@@ -292,7 +299,7 @@ The method matches stage 3 (calibrated to 0.75 % RMS relative σ perturbation, 2
 - **Blocks included:**
   - cross-reaction, e.g. U-235 σf–σc;
   - cross-material, U-235 σf with U-238 σf/σc (from fission-ratio measurements).
-- **Size:** 3,027 groups in total (U-235: 717 per parameter). The eigenvalues clipped to make the matrix positive semi-definite are 0.19 % of the trace.
+- **Size:** 1,763 groups in total (U-235 fission: 688). Each parameter uses the union of the boundaries of the blocks it belongs to. The eigenvalues clipped to make the matrix positive semi-definite are 0.27 % of the trace.
 - **Sampling:** log-normal, with E[m] = 1 and Cov(m) = C exactly.
 - **Data source:** POINT2025 carries no covariances. They are read from the ENDF/B-VIII.1 files of the same evaluation.
 - **Paired design:** every method uses the *same* draws. `full` applies them to the original curves, and the latent methods encode → decode the perturbed curve. Each latent result can therefore be compared to `full` sample by sample.
@@ -309,7 +316,7 @@ The method matches stage 3 (calibrated to 0.75 % RMS relative σ perturbation, 2
 | | σ and ν̄ perturbed | σ only |
 |---|---|---|
 | first order, √(SᵀCS) | 0.752 % | 0.610 % |
-| Monte Carlo (2,000 samples, full space) | 0.756 % (std 0.0076) | 0.614 % (std 0.0062) |
+| Monte Carlo (2,000 samples, full space) | 0.752 % (std 0.0076) | 0.602 % (std 0.0060) |
 | synthetic prior, for comparison | 0.42 % (std 0.0042) | — |
 
 Share of the k∞ variance, by reaction and energy region (thermal < 0.625 eV < epithermal/resonance < 0.1 MeV < fast):
@@ -334,12 +341,12 @@ Share of the k∞ variance, by reaction and energy region (thermal < 0.625 eV < 
 
 | Prior | Method | k∞ mean | k∞ std | std / full | corr with full | slope |
 |---|---|---|---|---|---|---|
-| σ and ν̄ | full | 1.0047 | 0.0076 | 1.00 | — | — |
-| σ and ν̄ | latent PCA (k=64), anchored | 1.0047 | 0.0080 | 1.06 | **0.94** | **1.00** |
-| σ and ν̄ | latent AE (k=8), anchored | 1.0010 | 0.0189 | 2.49 | 0.38 | 0.95 |
-| σ only | full | 1.0049 | 0.0062 | 1.00 | — | — |
-| σ only | latent PCA (k=64), anchored | 1.0047 | 0.0065 | 1.06 | **0.92** | **0.98** |
-| σ only | latent AE (k=8), anchored | 1.0007 | 0.0185 | 2.99 | 0.30 | 0.90 |
+| σ and ν̄ | full | 1.0044 | 0.0076 | 1.00 | — | — |
+| σ and ν̄ | latent PCA (k=64), anchored | 1.0043 | 0.0080 | 1.06 | **0.94** | **1.00** |
+| σ and ν̄ | latent AE (k=8), anchored | 1.0003 | 0.0193 | 2.55 | 0.37 | 0.95 |
+| σ only | full | 1.0048 | 0.0060 | 1.00 | — | — |
+| σ only | latent PCA (k=64), anchored | 1.0048 | 0.0064 | 1.06 | **0.92** | **0.98** |
+| σ only | latent AE (k=8), anchored | 1.0012 | 0.0185 | 3.06 | 0.27 | 0.82 |
 
 (ν̄ is not compressed and gets the same perturbation in every method, so the "σ only" rows are the fair test of the compressor.)
 
@@ -408,8 +415,8 @@ The totals (MT1) are reconstructed with the same model, since Σ_t enters the fl
 
 | | dilute | shielded |
 |---|---|---|
-| k∞ rel. std, first order / MC (σ and ν̄) | 0.752 % / 0.756 % | **0.490 % / 0.492 %** |
-| k∞ rel. std, first order / MC (σ only) | 0.610 % / 0.614 % | **0.217 % / 0.218 %** |
+| k∞ rel. std, first order / MC (σ and ν̄) | 0.752 % / 0.752 % | **0.490 % / 0.481 %** |
+| k∞ rel. std, first order / MC (σ only) | 0.610 % / 0.602 % | **0.217 % / 0.215 %** |
 | share of variance: U-238 (n,γ) | 51.8 % | 5.5 % |
 | share of variance: U-235 ν̄ | 34.0 % | **80.0 %** |
 | share of variance: U-235 (n,f) | 13.2 % | 9.3 % |
@@ -425,10 +432,10 @@ Paired latent vs full space, physical prior:
 
 | Run | latent PCA k=64 anchored: corr / slope / std ratio | latent AE k=8 anchored: corr / slope / std ratio |
 |---|---|---|
-| dilute, σ and ν̄ | 0.945 / 1.00 / 1.06 | 0.381 / 0.95 / 2.49 |
-| **shielded, σ and ν̄** | **0.998 / 1.00 / 1.00** | 0.905 / 1.00 / 1.10 |
-| dilute, σ only | 0.922 / 0.98 / 1.06 | 0.301 / 0.90 / 2.99 |
-| **shielded, σ only** | **0.992 / 1.01 / 1.02** | 0.652 / 0.93 / 1.43 |
+| dilute, σ and ν̄ | 0.943 / 1.00 / 1.06 | 0.372 / 0.95 / 2.55 |
+| **shielded, σ and ν̄** | **0.998 / 1.00 / 1.01** | 0.894 / 1.00 / 1.12 |
+| dilute, σ only | 0.917 / 0.98 / 1.06 | 0.269 / 0.82 / 3.06 |
+| **shielded, σ only** | **0.992 / 1.00 / 1.01** | 0.651 / 0.93 / 1.44 |
 
 - **With the shielded FOM, the PCA latent space carries 98 % of the per-sample k∞ variance** (corr² for σ only).
   - The poorly compressed resonance region now matters less, because the flux there is depressed.
@@ -437,7 +444,104 @@ Paired latent vs full space, physical prior:
 
 ---
 
-## 9. Big-data view: cost of the dense data
+## 9. Experiment H — the project claim, tested on the whole library
+
+**Claim:** a compact latent space is a faithful representation for uncertainty propagation. The perturbation that the evaluated covariances induce in a curve should survive the round trip encode → decode, for *every* curve, not only for one reactor scalar.
+
+Why the earlier experiments cannot test this:
+- k∞ is a single number. Its uncertainty is carried by a handful of directions: 90 % of its variance lies in 8–70 eigen-directions of the prior.
+- The ENDF covariances are already a coarse group representation. The reactor prior has 1,763 groups and rank ≈ 800, versus 120,000 grid values.
+- So a one-QoI study says little about whether the latent space is a good *general* UQ representation.
+
+**Setup** (`heisenbig/library_uq.py`, `python -m heisenbig.library_uq --run …`):
+
+| Item | Choice |
+|---|---|
+| QoIs | for every curve (558 nuclides × MT 1/2/18/102 = 1,758 curves): 3-group flux-weighted σ (thermal < 0.625 eV < resonance < 0.1 MeV < fast) → 5,274 QoIs |
+| Prior | each nuclide's own MF=33 covariances, including cross-MT blocks; log-normal; 300 paired draws |
+| Methods | `full`; `pca` = pipeline PCA k=64 (fitted on all rows); `pca_split` = PCA k=64 refitted on the 80 % training split; `ae` = pipeline AE k=8 (training split). All latent methods are anchored |
+| Verdict per QoI | *reproduced* if corr(ΔQ_latent, ΔQ_full) ≥ 0.9 **and** \|std ratio − 1\| ≤ 10 %. QoIs with full-space rel. std < 1e-4 are excluded |
+| Distribution | `xs_wide` grouped by nuclide (`applyInPandas`). Each task reads its ENDF file, builds the prior, samples and runs the compressors |
+
+**Covariance coverage:**
+
+| | MT1 | MT2 | MT18 | MT102 | all |
+|---|---|---|---|---|---|
+| curves with usable covariance | 163 | 199 | 73 | 214 | **649** (217 nuclides) |
+| no MF=33, or only derived (NC) / LB=0 data | 395 | 357 | 15 | 340 | 1,107 |
+| invalid (not positive semi-definite) | — | 2 | — | — | 2 (O-16, Li-6 MT2) |
+
+Coverage note: ENDF/B-VIII.1 itself has no covariances for 341 of 558 materials. The 1,682 QoIs with non-negligible uncertainty are the test set.
+
+New format support was needed for the library:
+- LB=8 (short-range variance, grid-dependent) is now implemented.
+- Blocks that are grossly non-PSD are rejected rather than "repaired". O-16 and Li-6 elastic have correlations up to 2×10⁶.
+
+### 9.1 Validation and what the library's uncertainty looks like
+
+![validation](figures/library_validation.png)
+
+- **Full-space MC matches the first-order std.** The median difference is 3.7 % and the p95 is 15 %, consistent with 300-sample noise (±4 %). The QoIs are linear in the multipliers, so this checks the whole sampler: parsing, block expansion, log-normal transform and grid mapping.
+- **The evaluated relative uncertainties span four decades:** 5th / 50th / 95th percentiles are 0.7 % / 9 % / 84 %.
+
+### 9.2 Verdict
+
+| Latent space | dims per curve | uncertain QoIs | **reproduced** | corr ≥ 0.9 | std within ±10 % | median corr | median std ratio |
+|---|---|---|---|---|---|---|---|
+| PCA k=64, fitted on all rows | 64 | 1,682 | **92.4 %** | 97.2 % | 92.7 % | 0.9999 | 0.999 |
+| PCA k=64, fitted on the training split | 64 | 1,682 | **92.3 %** | 97.0 % | 92.4 % | 0.9999 | 0.998 |
+| AE k=8, training split | 8 | 1,682 | 28.8 % | 66.1 % | 35.8 % | 0.953 | 0.961 |
+
+| Reproduced [%] | train curves | held-out curves |
+|---|---|---|
+| PCA (training split) | 92.6 | 92.2 |
+| AE | 26.1 | 29.5 |
+
+![pass](figures/library_pass.png)
+
+![corr vs ratio](figures/library_corr_ratio.png)
+
+**Key message:**
+- **The claim holds for PCA.** With 64 numbers per curve instead of 20,000 (312× smaller), the latent space carries the evaluated uncertainty of 92 % of all library QoIs.
+- **This is not memorisation.** Held-out curves do as well as training curves.
+- **The AE latent space is not a usable UQ representation.** Its encoder reacts to small perturbations with changes unrelated to them.
+
+**Where PCA fails** (130 of 1,682 QoIs, training-split PCA):
+
+| | thermal | resonance | fast |
+|---|---|---|---|
+| reproduced | 94.7 % | **83.9 %** | 98.5 % |
+| std ratio > 1.1 | 1.8 % | 12.6 % | 0.9 % |
+
+| full-space rel. std of the QoI | < 0.1 % | 0.1–1 % | 1–10 % | > 10 % |
+|---|---|---|---|---|
+| QoIs | 10 | 114 | 765 | 793 |
+| reproduced (PCA, training split) | 0 % | 56 % | 94 % | 97 % |
+
+- **Most failures inflate the std** (90 of 130 fail by ratio > 1.1). The round trip adds noise that is unrelated to the perturbation.
+- **The failures concentrate in two places:**
+  - in the resonance group, where §3 and §8 already showed that the compression is weakest;
+  - in QoIs that are barely uncertain (< 1 %), where that noise floor is comparable to the physical signal.
+- **The worst nuclides** are resonance-rich structural and heavy materials: Au-197, Ni-60, W-180/184 and Pt-194/196/197, with 40–50 % of their QoIs reproduced.
+
+### 9.3 Dimensions and cost
+
+| Representation | dimensions | reduction |
+|---|---|---|
+| energy grid, all 1,758 curves | 35,160,000 | |
+| energy grid, the 649 curves with covariance | 12,980,000 | 1× |
+| PCA latent (k=64), same curves | 41,536 | **312×** |
+| AE latent (k=8), same curves | 5,192 | 2,500× (but fails) |
+
+- **Wall clock: 420 s** for all 558 nuclides, 300 samples and 3 compressors on the 12 GB Docker VM.
+  - The AE limits the job to 4 concurrent tasks (memory).
+  - A PCA-only run takes 34 s for 8 nuclides at 16-way concurrency.
+- **Per-nuclide task time** (prior build + 300 samples × 3 compressors): the median is 5.9 s and the largest is Fe-56 at 18 s. That is 1,421 task-seconds in total, so 4-way concurrency gives the 420 s wall clock (~85 % parallel efficiency).
+- **The job needs no driver-side data beyond the broadcast models.** Each task reads its own ENDF file and its rows of `xs_wide`.
+
+---
+
+## 10. Big-data view: cost of the dense data
 
 | Wall clock | ENDF MF=3 | POINT2025 |
 |---|---|---|
@@ -460,12 +564,12 @@ Paired latent vs full space, physical prior:
 
 ---
 
-## 10. Suggested slide outline
+## 11. Suggested slide outline
 
 | # | Slide title | One-line message | Visual |
 |---|---|---|---|
 | 1 | Sparse vs dense cross sections | MF=3 has no resonances; POINT2025 has 39× more points and a physical k∞ (1.005 vs 0.664) | `endf_vs_point2025_curves.png` + table §2 |
-| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §9 |
+| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §10 |
 | 3 | PCA vs AE on dense data | PCA more accurate and ~1000× cheaper; AE's zero-mask advantage is gone | `endf_vs_point2025_compressors.png` |
 | 4 | The hidden bias: Jensen's inequality | log-space models under-count U-238 capture 6.94 → 0.9–1.9 b → k∞ +50–75 % | table §4 (U-238 row) |
 | 5 | Anchored latent MC | anchoring removes the bias; spread depends on the prior | `endf_vs_point2025_kinf.png` |
@@ -473,14 +577,16 @@ Paired latent vs full space, physical prior:
 | 7 | What the reconstructions look like | correct integrals, smeared shapes | `rrr_linear_u238.png` |
 | 8 | Latent space as a UQ space | linear latent gives 19 % of the true spread; window-mean PCA ~1.25× | table §6.3 |
 | 9 | A physical prior: ENDF covariances | k∞ uncertainty ≈ 750 pcm; U-238 capture, U-235 ν̄, U-235 fission dominate | `mf33_prior_relstd.png` + `mf33_kinf_contributions.png` |
-| 10 | Does the latent space carry the physical uncertainty? | PCA yes (corr 0.92–0.94, slope ≈ 1), AE no (corr 0.3–0.4) | `mf33_paired.png` |
+| 10 | Does the latent space carry the physical uncertainty? | PCA yes (corr 0.92–0.94, slope ≈ 1), AE no (corr 0.27–0.37) | `mf33_paired.png` |
 | 11 | A figure of merit that sees shapes | self-shielding: the "perfect" integral-preserving compressor is off by 9–33 % | `shielded_flux.png` + `shielded_compressors.png` |
 | 12 | Uncertainty, done right | 490 pcm, U-235 ν̄ 80 %; infinite dilution overstated it 1.5× and ranked U-238 capture first | `shielded_contributions.png` |
-| 13 | Takeaways and next steps | see §11 | — |
+| 13 | The claim, library-wide | PCA k=64 (312× smaller) reproduces the evaluated uncertainty of 92 % of 1,682 QoIs, held-out curves included; AE 29 % | `library_pass.png` + table §9.2 |
+| 14 | Where it fails, and what it cost | resonance group and < 1 % QoIs; 558 Spark tasks in 7 min | `library_corr_ratio.png` + table §9.3 |
+| 15 | Takeaways and next steps | see §12 | — |
 
 ---
 
-## 11. Takeaways and next steps
+## 12. Takeaways and next steps
 
 1. Use POINT2025, with bin-averaged resampling, for every physics statement.
 2. Use PCA, not the current AE, on dense data.
@@ -488,10 +594,12 @@ Paired latent vs full space, physical prior:
 4. Store band integrals exactly. `WindowMeanPCACompressor` fixes the one-group bias at the cost of one coordinate.
 5. Use the ENDF covariances (`--prior mf33`) for any statement about the size of the uncertainty. The synthetic prior is only a test signal.
 6. Judge compressors with a shape-sensitive FOM (`--fom shielded`). Integral-only metrics hide smeared resonances, and they over-weight U-238 capture in the uncertainty.
+7. The supported claim: **a 64-dimensional PCA latent space per curve carries the evaluated uncertainty of 92 % of the library's QoIs.** The remaining 8 % sit in the resonance region and in barely uncertain QoIs.
 
 Next steps:
 - Generalise to **several energy bands with exact means** (multigroup-preserving), and wire this in as a pipeline compressor option.
-- **Compress resonance shapes, not only integrals.** Under the shielded FOM, no current compressor is within 5 % for the right reason.
+- **Compress resonance shapes, not only integrals.** Under the shielded FOM, no current compressor is within 5 % for the right reason. The same weakness causes most of the 8 % library failures.
+- **Repeat runs** (seeds, splits) to put error bars on the pass rates.
 - For energy-resolved sensitivities, find a representation that keeps resonance shapes, e.g. per-nuclide bases or resonance-parameter (MF=2/MF=32) space.
 
 ## Reproduce
@@ -504,5 +612,6 @@ bash scripts/run_thin_e2e.sh --source point --compressor ae --latent-anchor   # 
 docker compose exec dev python -m heisenbig.pipeline --source point --compressor ae --uq-only --prior mf33
 docker compose exec dev python -m heisenbig.pipeline --source point --compressor ae --uq-only --prior mf33 --prior-no-nubar
 # the same three stage-3 runs again with --fom shielded (synthetic, mf33, mf33 --prior-no-nubar)
-# then run notebooks/02_endf_vs_point2025.ipynb, 03_rrr_linear.ipynb, 04_mf33_prior.ipynb and 05_shielded_fom.ipynb
+docker compose exec dev python -m heisenbig.library_uq --run data/processed/point2025-293.6K --n-samples 300 --compressors pca pca_split ae
+# then run notebooks 02_endf_vs_point2025, 03_rrr_linear, 04_mf33_prior, 05_shielded_fom and 06_library_uq
 ```
