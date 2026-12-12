@@ -124,6 +124,17 @@ Details: [docs/experiments_report.md](docs/experiments_report.md) §8, `notebook
 
 Details: [docs/experiments_report.md](docs/experiments_report.md) §9, `notebooks/06_library_uq.ipynb`.
 
+**Stage 4: "+0.5 % at energy E" (`python -m heisenbig.sensitivity --run … --fom shielded`).** This computes sensitivity profiles of k∞ for every reactor input over 300 energy bins, both in full space and through the latent space.
+- **Integrals:** PCA keeps the integral sensitivities exactly (< 0.3 %).
+- **Energy resolution:** only about 3–6 groups. Localised perturbations are smeared, so energy-resolved sensitivities should be computed in full space.
+- **Self-shielding:** +0.5 % U-238 capture at the 6.67 eV resonance costs 72 pcm at infinite dilution but only 4 pcm when shielded.
+
+**Scale-up (`python -m heisenbig.multitemp --temps 0K 293.6K 600K 900K 1200K`).** Five POINT2025 temperatures go through one Spark job.
+- **Volume:** 2,790 files and 4.9 GB of text become 152 M rows in 556 s. Stage 1 scales to 4.4× on 8 cores (`scripts/spark_scaling.sh`).
+- **Physics:** the fuel-temperature (Doppler) coefficient is −0.9 to −0.7 pcm/K, ∝ 1/√T. It is invisible at infinite dilution, and the PCA latent space gets it 14–42 % too small. Details: §12 of the report, `notebooks/09_scale_up.ipynb`. What broke along the way, and how the pipeline is distributed: [docs/bigdata_architecture.md](docs/bigdata_architecture.md).
+
+Deep compression (the MLP autoencoder) is a negative result on this data: linear PCA wins on every test. Details: [docs/experiments_report.md](docs/experiments_report.md) §11, `notebooks/08_energy_sensitivity.ipynb`.
+
 **Limitations of this version**
 - **With `--source endf`, absolute k∞ is not physical.** ENDF MF=3 holds only a background in the resolved resonance region. U-235 fission and capture are exactly zero below 2.24 keV, so thermal fission is missing entirely. Use `--source point` for the resonances.
 - **ν̄** is read from ENDF MF=1/MT=452 for U-235 and U-238. The constants 2.43 and 2.8 are only used if that read fails; they are not used in the current runs.

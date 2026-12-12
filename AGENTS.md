@@ -30,7 +30,7 @@ safety-relevant quantities.
 AGENTS.md              ← this file (CLAUDE.md just points here)
 docker-compose.yml     ← shared environment (dev container + optional HDFS)
 docker/                ← Dockerfile, pinned requirements, HDFS image/config
-scripts/               ← download_endf.sh, download_point2025.sh, download_ace_sample.sh;
+scripts/               ← download_endf.sh, download_point2025.sh, download_ace_sample.sh, spark_scaling.sh;
                          run_thin_e2e.sh (pipeline entry point)
 notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (stage 4 analysis),
                          02_endf_vs_point2025 (MF=3 vs POINT2025 comparison),
@@ -38,7 +38,9 @@ notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (sta
                          04_mf33_prior (ENDF covariances as the MC prior),
                          05_shielded_fom (NR self-shielded k∞, a shape-sensitive FOM),
                          06_library_uq (the project claim tested on the whole library),
-                         07_error_bars (repeats over seeds/splits, bootstrap CIs)
+                         07_error_bars (repeats over seeds/splits, bootstrap CIs),
+                         08_energy_sensitivity (stage 4: sensitivity profiles, latent energy resolution),
+                         09_scale_up (5 temperatures, Spark scaling, Doppler coefficient)
 src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in container)
   spark.py             ← get_spark(hdfs=...) SparkSession factory
   etl.py               ← stage 1: ENDF files → long Parquet (Spark, one task per file)
@@ -48,10 +50,13 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   uq.py                ← stage 3: k_inf figure of merit, reference flux, Spark MC (latent vs full)
   covariance.py        ← stage 3 option: ENDF MF=33/MF=31 covariance prior (--prior mf33), sandwich rule
   library_uq.py        ← stage 3c: library-wide UQ (every curve's 3-group QoIs, full vs latent, Spark)
+  sensitivity.py       ← stage 4: energy-resolved "+0.5 % at E" sensitivities of k∞ (full vs latent, Spark)
+  multitemp.py         ← scale-up: several POINT2025 temperatures in one run, Doppler coefficient
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline),
                          test_covariance.py (MF=33 prior)
-docs/                  ← longer notes: endf_vs_point2025.md (lab notes), experiments_report.md
+docs/                  ← longer notes: bigdata_architecture.md (distribution design, lessons learned),
+                         endf_vs_point2025.md (lab notes), experiments_report.md
                          (report/slide-ready summary of all experiments), figures/ (PNGs it embeds)
 data/                  ← git-ignored. raw/, processed/, downloads/
 ```
@@ -250,7 +255,8 @@ Open:
   Candidates: per-nuclide or per-resonance bases, compressing the shielded flux-weighted
   quantity, a shape-aware loss for the AE.
 - The shielded k∞ (1.65) has a fixed spectrum shape and a homogenised cell, so it is still a proxy.
-- Multiple temperatures: only 293.6 K is wired into a run; `--temperature` picks one per run.
+- Multiple temperatures: `multitemp.py` runs several in one job, but `pipeline.py` / `library_uq` /
+  `sensitivity` still take one temperature per run.
 
 Decisions (thin end-to-end pipeline, branch `feat/thin-e2e`, 2026-11-25):
 - **Data**: thin version uses ENDF MF=3 at 0 K, MT 1/2/18/102 only. MF=3 is only a background
@@ -433,4 +439,41 @@ Decisions (library-wide UQ, branch `feat/library-uq`, 2026-12-12):
   - Held-out L2 varies ±0.06 between splits, so compare compressors on the same split.
   - Reactor MC conclusions hold within bootstrap 95 % CIs.
   - A PCA-only library run takes 90 s.
+
+Decisions (stage 4 and deep compression, branch `feat/energy-sensitivity`, 2026-12-12):
+- **Deep compression is reported as a negative result.** Linear PCA beats the MLP AE on every
+  test (reconstruction, k∞ bias, library UQ 92 % vs 29 %, sensitivity profiles), so a linear
+  latent space is sufficient for this data. Another deep-compression experiment is optional,
+  if time allows.
+- **`sensitivity.py`**: +0.5 % in one of 300 log-uniform bins for each reactor row and for ν̄
+  gives S = Δln k/0.005.
+  - Methods: full vs encode → decode (anchored).
+  - Spark: one task per (input, 25-bin chunk), 96 tasks, 12–18 s per FOM.
+  - `uq.fom_context` was factored out of `run_uq` so stage 4 builds the same FOM.
+- **Result (POINT2025)**:
+  - PCA keeps whole-row sensitivities within 0.3 % (AE: up to 21 %).
+  - Profile error ≤ 10 % only at ≤ 6 groups, and 30–70 % at 15–300 groups. A perturbation through
+    the latent space spans ≤ k shared directions, so localised bumps smear.
+  - U-238 σc at 6.67 eV, +0.5 %: −72 pcm dilute vs −4 pcm shielded.
+  - 94 % of the shielded k∞ variance comes from the thermal range.
+  - Recipe: energy-resolved sensitivities in full space; the latent space for propagation to
+    integral QoIs.
+
+Decisions (scale-up, branch `feat/scale-up`, 2026-12-12):
+- **Data**: POINT2025 0 K, 293.6 K, 600 K, 900 K, 1200 K (MD5s recorded in `download_point2025.sh`).
+  - `etl.run_etl` takes a list of dirs.
+  - `grid.resample_long` groups by (nuclide, MT, temperature_k).
+  - `grid.load_wide` accepts a `where` filter. Single-temperature outputs are unchanged.
+- **Memory on the 12 GB VM**:
+  - Analyse one temperature slice at a time and free it (`gc`).
+  - Set `spark.sql.parquet.columnarReaderBatchSize=256` for 20,000-value rows; the default 4,096-row
+    batch needs ~650 MB per task and OOMs the executor heap.
+- **Result**:
+  - 2,790 files / 4.93 GB text → 151.8 M rows (0 K: 75 M; U-238 σc at 0 K: 1.79 M points).
+    Stage 1 takes 556 s, stage 2 264 s.
+  - Strong scaling of stage 1 (293.6 K): 1.87× / 3.17× / 4.37× / 4.43× on 2/4/8/10 cores. File-size skew
+    (one task per file) is the plateau.
+  - Doppler coefficient (fuel at T, moderator at 293.6 K, shielded): −0.91 / −0.75 / −0.66 pcm/K
+    for 293.6→600→900→1200 K, ≈ −20/√T. Infinite dilution gives ≈ 0.
+  - PCA bases: the 293.6 K basis is 14–42 % low; the all-T basis gets the wrong sign.
 

@@ -6,6 +6,7 @@
 # Usage (host or container):
 #   bash scripts/download_point2025.sh                 # 293.6K only (~243 MB download)
 #   bash scripts/download_point2025.sh 293.6K 600K 900K
+#   bash scripts/download_point2025.sh 0K 600K 900K 1200K   # scale-up set (~1.4 GB download, ~4 GB extracted)
 #
 # Available: 0K 293.6K 600K 900K 1200K 1500K 1800K (+ astrophysical temperatures).
 # https://www.nndc.bnl.gov/endf-library/B-VIII.1/POINT2025
@@ -21,7 +22,11 @@ BASE_URL="https://www.nndc.bnl.gov/endf-library/B-VIII.1/POINT2025/files"
 # Temperatures without an entry are checked with `gzip -t` only.
 known_md5() {
   case "$1" in
+    0K)     echo "cb458904aaacf513f06c55c7ab73c5c6" ;;
     293.6K) echo "12c5839b18a9b8ac21ebc138112af797" ;;
+    600K)   echo "d6bfda84c8e0949da262c518addbbefa" ;;
+    900K)   echo "409a710b1b171ea05e616d0930c3aee0" ;;
+    1200K)  echo "956570cb179af44c9e255b0d2689860d" ;;
     *) echo "" ;;
   esac
 }

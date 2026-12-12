@@ -379,17 +379,11 @@ def calibrate_latent_scale(model, z0: np.ndarray, code_std: np.ndarray, xs_rec: 
     return c, measured
 
 
-def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_dir: str | Path,
-           out_uri: str, summary_path: str | Path, cfg: UQConfig = UQConfig(),
-           code_std: dict | None = None) -> dict:
-    """meta/X: wide table (from grid.load_wide).
-
-    compressors: a fitted Compressor, or {name: Compressor} (e.g. {"pca": …, "ae": …}).
-    code_std: {name: per-dimension std of training codes}; defaults to the std of
-    the codes of all rows in X.
-    """
-    if not isinstance(compressors, dict):
-        compressors = {"pca": compressors}
+def fom_context(meta, X: np.ndarray, energies: np.ndarray, raw_dir: str | Path,
+                cfg: UQConfig = UQConfig()) -> tuple[list, dict, dict | None, dict]:
+    """Everything the figure of merit needs, from the wide table: (rows, ctx, MT1 totals or
+    None, ν̄ sources). ctx holds the reactor rows ``xs_orig`` [R, N], ν̄, densities, flux
+    ``phi`` and weights ``w``, plus the shielding inputs when ``cfg.fom == "shielded"``."""
     rows = [(n, mt) for n in cfg.densities for mt in FOM_MTS
             if ((meta["nuclide"] == n) & (meta["mt"] == mt)).any()]
     missing = [n for n in cfg.densities if n not in set(meta["nuclide"])]
@@ -406,7 +400,7 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
     phi = reference_flux(energies, cfg.flux)
     w = collapse_weights(energies, phi)
     base = {
-        "rows": rows, "nu": nu, "densities": cfg.densities, "w": w,
+        "rows": rows, "nu": nu, "densities": cfg.densities, "w": w, "phi": phi,
         "batch_size": cfg.batch_size, "n_samples": cfg.n_samples, "seed": cfg.seed,
         "xs_orig": xs_orig, "f0": to_features(xs_orig),
         # full space: d xs/xs ≈ ln10 · d log10 xs
@@ -427,6 +421,22 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
         log.info("shielded FOM: σ_p %s", {k: round(v, 2) for k, v in sigma_p.items()})
     elif cfg.fom != "dilute":
         raise ValueError(f"unknown fom {cfg.fom!r}")
+    return rows, base, tot_orig, nu_src
+
+
+def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_dir: str | Path,
+           out_uri: str, summary_path: str | Path, cfg: UQConfig = UQConfig(),
+           code_std: dict | None = None) -> dict:
+    """meta/X: wide table (from grid.load_wide).
+
+    compressors: a fitted Compressor, or {name: Compressor} (e.g. {"pca": …, "ae": …}).
+    code_std: {name: per-dimension std of training codes}; defaults to the std of
+    the codes of all rows in X.
+    """
+    if not isinstance(compressors, dict):
+        compressors = {"pca": compressors}
+    rows, base, tot_orig, nu_src = fom_context(meta, X, energies, raw_dir, cfg)
+    xs_orig, nu, w, phi = base["xs_orig"], base["nu"], base["w"], base["phi"]
     k_orig = float(_fom_from_rows(xs_orig[None], base)[0])
     k_orig_dilute = float(_fom_from_rows(xs_orig[None], base | {"fom": "dilute"})[0])
     log.info("nominal k_inf (original curves, %s): %.5f (dilute %.5f)", cfg.fom, k_orig, k_orig_dilute)

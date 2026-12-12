@@ -123,15 +123,20 @@ def resample_long(spark, long_uri: str, wide_uri: str, grid: Grid, grid_path: st
         T.StructField("xs", T.ArrayType(T.DoubleType())),
     ])
     long_df = spark.read.parquet(long_uri)
-    wide = long_df.groupBy("nuclide", "mt").applyInPandas(_resample_group, schema)
-    wide.orderBy("nuclide", "mt").write.mode("overwrite").parquet(wide_uri)
+    # temperature is part of the curve key: several POINT2025 temperatures can share a table
+    wide = long_df.groupBy("nuclide", "mt", "temperature_k").applyInPandas(_resample_group, schema)
+    wide.orderBy("nuclide", "mt", "temperature_k").write.mode("overwrite").parquet(wide_uri)
     grid.save(grid_path)
     n_rows = spark.read.parquet(wide_uri).count()
     return {"rows": n_rows, "grid_n": grid.n, "emin": grid.emin, "emax": grid.emax, "mode": grid.mode}
 
 
-def load_wide(spark, wide_uri: str):
-    """Wide table → (pandas metadata frame, X[rows, N] numpy matrix)."""
-    pdf = spark.read.parquet(wide_uri).orderBy("nuclide", "mt").toPandas()
+def load_wide(spark, wide_uri: str, where: str | None = None):
+    """Wide table → (pandas metadata frame, X[rows, N] numpy matrix). ``where`` is an
+    optional Spark SQL filter, e.g. "temperature_k = 600.0", to load one slice."""
+    df = spark.read.parquet(wide_uri)
+    if where:
+        df = df.where(where)
+    pdf = df.orderBy("nuclide", "mt", "temperature_k").toPandas()
     X = np.vstack(pdf["xs"].to_numpy()) if len(pdf) else np.zeros((0, 0))
     return pdf.drop(columns=["xs"]), X
