@@ -31,6 +31,33 @@ compressor's nominal error no longer biases k_inf. This matters for dense data,
 where log-space compressors smooth the resonances away (10^mean(log σ) is a
 geometric mean, far below ∫σ dE).
 
+``prior="mf33"`` replaces the synthetic noise by the evaluated covariances
+(``heisenbig.covariance``: MF=33 for the σ rows, MF=31 for ν̄, log-normal sampling). Every
+method then uses the *same* physical draws, so results are paired per sample:
+
+* ``full`` applies the sampled group multipliers to the original curves (and to ν̄).
+* ``latent_<name>`` encodes that perturbed curve and decodes it (what survives the
+  compressor), ``latent_<name>_anchored`` adds the decoded change to the original curves.
+  ν̄ is not compressed, so it gets the same perturbation in every method.
+
+The summary then also holds the first-order (sandwich-rule) k_inf uncertainty with its
+split by reaction, and per latent method the correlation and regression slope of its
+per-sample Δk against ``full`` (slope 1, corr 1 = the latent space carries all of the
+propagated uncertainty).
+
+``fom="shielded"`` makes the figure of merit see resonance *shapes*: the flux is
+self-shielded with the narrow-resonance (NR) approximation in the homogeneous mixture,
+
+    φ(E) = φ_ref(E) · Σ_ref(E) / Σ_t(E)          for 0.625 eV < E < 1 MeV, else φ_ref(E),
+
+where Σ_t uses the total cross sections (MT1) of all four nuclides and Σ_ref replaces the
+uranium totals by constant potential scattering σ_p (median elastic σ over 1 eV–10 keV), so
+the factor is ~1 between resonances and dips inside them. Perturbing σf/σc changes Σ_t by
+the same amount. The weights are then per sample. This removes most of the U-238 resonance
+capture that the infinite-dilution proxy counts (⟨σc⟩ 6.9 → 1.3 b on POINT2025), and a
+compressor that keeps integrals but smears resonances no longer reproduces k_inf. It is still
+a one-group proxy with a fixed spectrum shape, not a lattice calculation.
+
 CAVEAT: with ``--source endf`` (MF=3 only) the resolved resonance region holds
 only a background, so absolute k_inf is not physical. ``--source point``
 (POINT2025) has the resonances; k_inf is then infinite-dilution (no resonance
@@ -70,6 +97,8 @@ DEFAULT_DENSITIES = {
 # Fallback ν̄ if MF=1/MT=452 cannot be read (thermal / fast-fission typical values).
 NU_FALLBACK = {"U235": 2.43, "U238": 2.8}
 FOM_MTS = (18, 102)
+SHIELD_RANGE = (0.625, 1e6)        # eV, where the NR self-shielding factor is applied
+SHIELDED = ("U235", "U238")        # nuclides whose total is replaced by σ_p in Σ_ref
 
 
 # ---------------------------------------------------------------------------
@@ -129,15 +158,25 @@ def k_inf(sig_f: dict, sig_c: dict, nu: dict, densities: dict, w: np.ndarray) ->
     """
     prod = 0.0
     absn = 0.0
+    dot = (lambda x: x @ w) if np.ndim(w) == 1 else (lambda x: np.sum(x * w, axis=-1))  # w [N] or [B, N]
     for nuc, n in densities.items():
         sf = sig_f.get(nuc)
         sc = sig_c.get(nuc)
         if sf is not None:
-            prod = prod + n * ((np.asarray(nu.get(nuc, 0.0)) * sf) @ w)
-            absn = absn + n * (sf @ w)
+            prod = prod + n * dot(np.asarray(nu.get(nuc, 0.0)) * sf)
+            absn = absn + n * dot(sf)
         if sc is not None:
-            absn = absn + n * (sc @ w)
+            absn = absn + n * dot(sc)
     return np.asarray(prod) / np.asarray(absn)
+
+
+def shielding_factor(energies: np.ndarray, tot: dict, densities: dict, sigma_p: dict,
+                     erange: tuple = SHIELD_RANGE) -> np.ndarray:
+    """NR self-shielding factor Σ_ref/Σ_t (module doc). tot: nuclide → σ_t [..., N]."""
+    St = sum(densities[n] * tot[n] for n in densities)
+    Sref = sum(densities[n] * (sigma_p[n] if n in sigma_p else tot[n]) for n in densities)
+    inside = (energies > erange[0]) & (energies < erange[1])
+    return np.where(inside, Sref / np.maximum(St, 1e-30), 1.0)
 
 
 def read_nubar(raw_dir: str | Path, nuclide: str, energies: np.ndarray):
@@ -164,21 +203,35 @@ class UQConfig:
     batch_size: int = 250
     target_rel_pert: float = 0.0075      # RMS relative xs perturbation (0.75 %)
     corr_len_decades: float = 0.5        # full-space correlation length in log10(E)
+    fom: str = "dilute"                  # "dilute" (infinite dilution) | "shielded" (NR self-shielding)
     full_corr_n: int = 2000              # max points for the full-space correlation factor
     max_batch_values: int = 4_000_000    # cap on samples·rows·N per Spark task (memory)
     torch_partitions: int = 4            # max concurrent tasks for torch-model methods (memory)
     latent_anchor: bool = False          # also run latent MC around the original curves (module doc)
+    prior: str = "synthetic"             # "synthetic" (calibrated kernel) | "mf33" (ENDF covariances)
+    cov_dir: str | None = None           # ENDF-6 files with MF=31/33 (default: raw_dir)
+    prior_nubar: bool = True             # mf33: also perturb ν̄_total of U-235/U-238 (MF=31)
     seed: int = 42
     densities: dict = field(default_factory=lambda: dict(DEFAULT_DENSITIES))
     flux: FluxSpec = field(default_factory=FluxSpec)
 
 
-def _fom_from_rows(xs_rows: np.ndarray, ctx: dict) -> np.ndarray:
-    """xs_rows [B, R, N] in ctx['rows'] order → k_inf [B]."""
+def _fom_from_rows(xs_rows: np.ndarray, ctx: dict, nu: dict | None = None) -> np.ndarray:
+    """xs_rows [B, R, N] in ctx['rows'] order → k_inf [B]. ``nu`` overrides ctx['nu']
+    (e.g. per-sample ν̄ [B, N])."""
     sig_f, sig_c = {}, {}
     for r, (nuc, mt) in enumerate(ctx["rows"]):
         (sig_f if mt == 18 else sig_c)[nuc] = xs_rows[:, r, :]
-    return k_inf(sig_f, sig_c, ctx["nu"], ctx["densities"], ctx["w"])
+    w = ctx["w"]
+    if ctx.get("fom", "dilute") == "shielded":
+        # Σ_t moves with the σf/σc rows: σ_t = σ_t,base + (σ_row − σ_row,base)
+        tot = {n: np.asarray(t) for n, t in ctx["tot_base"].items()}
+        for r, (nuc, _) in enumerate(ctx["rows"]):
+            tot[nuc] = tot[nuc] + (xs_rows[:, r, :] - ctx["xs_base"][r])
+        f = shielding_factor(ctx["energies"], tot, ctx["densities"], ctx["sigma_p"])
+        w = ctx["phi_dE"] * f
+        w = w / w.sum(axis=-1, keepdims=True)
+    return k_inf(sig_f, sig_c, ctx["nu"] if nu is None else nu, ctx["densities"], w)
 
 
 def _rel_pert_rms(xs_pert: np.ndarray, xs_nom: np.ndarray) -> float:
@@ -190,6 +243,22 @@ def _rel_pert_rms(xs_pert: np.ndarray, xs_nom: np.ndarray) -> float:
 
 
 _METHOD_SEED = {"latent_pca": 0, "full": 1, "latent_ae": 2}
+_PRIOR_SEED = 7          # mf33 prior: one code for all methods → paired draws
+
+
+def _prior_draw(rng, ctx: dict, b: int):
+    """b physical samples: (xs [b, R, N], nu {nuclide: [b, N]})."""
+    y = ctx["prior_mu"] + rng.standard_normal((b, ctx["prior_L"].shape[1])) @ ctx["prior_L"].T
+    m = np.exp(y)                                            # [b, D] group multipliers
+    xs = np.repeat(ctx["xs_orig"][None], b, axis=0)
+    nu = {k: np.asarray(v, dtype=float) for k, v in ctx["nu"].items()}
+    for target, gi in ctx["prior_map"]:
+        mult = np.where(gi >= 0, m[:, gi], 1.0)              # [b, N]
+        if isinstance(target, int):
+            xs[:, target, :] *= mult
+        else:
+            nu[target] = nu[target][None] * mult
+    return xs, nu
 
 
 def run_batch(batch_id: int, ctx: dict, method: str) -> list[tuple]:
@@ -202,9 +271,24 @@ def run_batch(batch_id: int, ctx: dict, method: str) -> list[tuple]:
     b = min(ctx["batch_size"], ctx["n_samples"] - n0)
     base_method = method.removesuffix("_anchored")          # anchored variants reuse the same draws
     code = _METHOD_SEED.get(base_method, sum(map(ord, base_method)))
+    if "prior_L" in ctx:
+        code = _PRIOR_SEED
     rng = np.random.default_rng([ctx["seed"], code, batch_id])
     R = len(ctx["rows"])
-    if method.startswith("latent"):
+    nu = None
+    if "prior_L" in ctx:
+        xs, nu = _prior_draw(rng, ctx, b)
+        nom = ctx["xs_orig"]
+        if method.startswith("latent"):
+            model = ctx["model"]
+            if hasattr(model, "net"):
+                import torch
+                torch.set_num_threads(1)
+            xs = model.decode(model.encode(xs.reshape(b * R, -1))).reshape(b, R, -1)
+            nom = ctx["xs_rec"]
+            if ctx.get("anchor"):
+                xs, nom = anchor_to_original(xs, nom, ctx["xs_orig"]), ctx["xs_orig"]
+    elif method.startswith("latent"):
         model = ctx["model"]
         if hasattr(model, "net"):          # torch model: one thread per Spark task, no oversubscription
             import torch
@@ -223,9 +307,34 @@ def run_batch(batch_id: int, ctx: dict, method: str) -> list[tuple]:
             eps = eps[:, i0] * (1.0 - t) + eps[:, i0 + 1] * t
         xs = from_features(f0[None] + ctx["sigma_f"] * eps.reshape(b, R, -1))
         nom = ctx["xs_orig"]
-    k = _fom_from_rows(xs, ctx)
+    k = _fom_from_rows(xs, ctx, nu)
     rel = [_rel_pert_rms(xs[i], nom) for i in range(b)]
     return [(method, n0 + i, float(k[i]), rel[i]) for i in range(b)]
+
+
+def fom_sensitivities(ctx: dict, n_groups: int, eps: float = 1e-3, chunk: int = 64) -> np.ndarray:
+    """S[d] = ∂ln k_inf/∂x_d for a relative perturbation of joint prior group d, by central
+    differences through ``_fom_from_rows`` (works for any FOM, e.g. the shielded one).
+    ctx needs 'prior_map' [(row index | ν̄ nuclide, group index per grid point)]."""
+    S = np.zeros(n_groups)
+    xs0, nu0 = ctx["xs_orig"], ctx["nu"]
+    for start in range(0, n_groups, chunk):
+        ds = np.arange(start, min(start + chunk, n_groups))
+        lnk = []
+        for sign in (1.0, -1.0):
+            m = np.zeros((len(ds), n_groups))
+            m[np.arange(len(ds)), ds] = sign * eps
+            xs = np.repeat(xs0[None], len(ds), axis=0)
+            nu = {k: np.asarray(v, dtype=float) for k, v in nu0.items()}
+            for target, gi in ctx["prior_map"]:
+                mult = 1.0 + np.where(gi >= 0, m[:, gi], 0.0)
+                if isinstance(target, (int, np.integer)):
+                    xs[:, target, :] *= mult
+                else:
+                    nu[target] = nu[target][None] * mult
+            lnk.append(np.log(_fom_from_rows(xs, ctx, nu)))
+        S[ds] = (lnk[0] - lnk[1]) / (2 * eps)
+    return S
 
 
 def anchor_to_original(xs_dec: np.ndarray, xs_rec: np.ndarray, xs_orig: np.ndarray) -> np.ndarray:
@@ -303,8 +412,46 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
         # full space: d xs/xs ≈ ln10 · d log10 xs
         "sigma_f": cfg.target_rel_pert / math.log(10),
     }
+    tot_orig = None
+    if cfg.fom == "shielded":
+        def row_of(n, mt):
+            hit = np.flatnonzero((meta["nuclide"] == n) & (meta["mt"] == mt))
+            if not len(hit):
+                raise ValueError(f"fom=shielded needs {n} MT{mt} in the wide table")
+            return X[int(hit[0])]
+        tot_orig = {n: row_of(n, 1) for n in cfg.densities}
+        win = (energies >= 1.0) & (energies <= 1e4)
+        sigma_p = {n: float(np.median(row_of(n, 2)[win])) for n in SHIELDED if n in cfg.densities}
+        base = base | {"fom": "shielded", "energies": energies, "phi_dE": phi * trapz_weights(energies),
+                       "sigma_p": sigma_p, "tot_base": tot_orig, "xs_base": xs_orig}
+        log.info("shielded FOM: σ_p %s", {k: round(v, 2) for k, v in sigma_p.items()})
+    elif cfg.fom != "dilute":
+        raise ValueError(f"unknown fom {cfg.fom!r}")
     k_orig = float(_fom_from_rows(xs_orig[None], base)[0])
-    log.info("nominal k_inf (original curves): %.5f", k_orig)
+    k_orig_dilute = float(_fom_from_rows(xs_orig[None], base | {"fom": "dilute"})[0])
+    log.info("nominal k_inf (original curves, %s): %.5f (dilute %.5f)", cfg.fom, k_orig, k_orig_dilute)
+
+    prior_info = None
+    if cfg.prior == "mf33":
+        from heisenbig import covariance
+        t0 = time.perf_counter()
+        prior = covariance.build_prior(cfg.cov_dir or raw_dir, rows,
+                                       [n for n in nu if cfg.prior_nubar])
+        mu, L = prior.lognormal()
+        L = L[:, np.abs(L).max(axis=0) > 0]                  # drop null directions
+        gidx = prior.grid_index(energies)
+        pmap = [(rows.index(p) if p[1] != covariance.NU else p[0], gi)
+                for p, gi in zip(prior.params, gidx)]
+        if cfg.fom == "dilute":
+            S = covariance.kinf_sensitivities(prior, energies, xs_orig, rows, nu, cfg.densities, w)
+        else:                       # flux depends on σ: finite differences
+            S = fom_sensitivities(base | {"prior_map": pmap}, len(mu))
+        prior_info = prior.info | {"sandwich": covariance.sandwich(prior, S),
+                                   "build_seconds": round(time.perf_counter() - t0, 2),
+                                   "rank": int(L.shape[1])}
+        base = base | {"prior_mu": mu, "prior_L": L, "prior_map": pmap}
+        log.info("mf33 prior: %d groups, rank %d, sandwich rel. std of k_inf %.4f",
+                 len(mu), L.shape[1], prior_info["sandwich"]["rel_std"])
 
     method_ctx, k_rec, latent_info, recon = {}, {}, {}, {}
     for name, model in compressors.items():
@@ -314,19 +461,27 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
         if s is None:
             s = model.encode(X).std(axis=0)
         s = np.where(s > 0, s, 1.0)
-        c, measured = calibrate_latent_scale(model, z0, s, xs_rec, cfg.target_rel_pert, cfg.seed)
-        k_rec[name] = float(_fom_from_rows(xs_rec[None], base)[0])
+        if prior_info is None:
+            c, measured = calibrate_latent_scale(model, z0, s, xs_rec, cfg.target_rel_pert, cfg.seed)
+        else:                       # mf33: latent samples are encoded physical samples
+            c, measured = None, None
+        rec_base = {}
+        if tot_orig is not None:    # plain latent: Σ_t from the reconstructed totals too
+            rec_base = {"tot_base": {n: model.decode(model.encode(t[None]))[0] for n, t in tot_orig.items()},
+                        "xs_base": xs_rec}
+        k_rec[name] = float(_fom_from_rows(xs_rec[None], base | rec_base)[0])
         latent_info[name] = {"k": int(model.k), "scale": c, "calibrated_rel_pert": measured}
         l2, ce = relative_errors(xs_orig, xs_rec), collapse_errors(xs_orig, xs_rec, w)
         recon[name] = {f"{n}/MT{mt}": {"rel_l2": float(l2[r]), "collapse_err": float(ce[r]),
                                        "collapsed_orig_b": float(xs_orig[r] @ w),
                                        "collapsed_rec_b": float(xs_rec[r] @ w)}
                        for r, (n, mt) in enumerate(rows)}
-        method_ctx[f"latent_{name}"] = base | {"model": model, "z0": z0, "xs_rec": xs_rec,
-                                               "code_std": s, "scale": c}
-        if cfg.latent_anchor:
-            method_ctx[f"latent_{name}_anchored"] = method_ctx[f"latent_{name}"] | {"anchor": True}
-        log.info("nominal k_inf (%s, k=%d): %.5f | latent scale %.4g", name, model.k, k_rec[name], c)
+        method_ctx[f"latent_{name}"] = base | rec_base | {"model": model, "z0": z0, "xs_rec": xs_rec,
+                                                          "code_std": s, "scale": c}
+        if cfg.latent_anchor or prior_info is not None:
+            method_ctx[f"latent_{name}_anchored"] = method_ctx[f"latent_{name}"] | {
+                "anchor": True} | ({"tot_base": tot_orig, "xs_base": xs_orig} if tot_orig else {})
+        log.info("nominal k_inf (%s, k=%d): %.5f | latent scale %s", name, model.k, k_rec[name], c)
     method_ctx["full"] = base  # L added inside the timed section below
 
     from pyspark.sql import types as T
@@ -339,14 +494,14 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
             method_ctx[m] = method_ctx[m] | {"batch_size": batch_size}
     sc = spark.sparkContext
     n_batches = math.ceil(cfg.n_samples / batch_size)
-    results, dfs = {}, []
+    results, dfs, samples = {}, [], {}
     schema = T.StructType([
         T.StructField("method", T.StringType()), T.StructField("sample_id", T.IntegerType()),
         T.StructField("k_inf", T.DoubleType()), T.StructField("rel_pert_rms", T.DoubleType()),
     ])
     for method, mctx in method_ctx.items():
         t0 = time.perf_counter()
-        if method == "full":   # building the correlation factor is part of full-space cost
+        if method == "full" and prior_info is None:   # building the correlation factor is part of full-space cost
             le = np.log10(energies)
             if len(le) <= cfg.full_corr_n:
                 mctx = mctx | {"L": corr_factor(le, cfg.corr_len_decades)}
@@ -370,7 +525,23 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
             "seconds": round(seconds, 2),
         }
         dfs.append(spark.createDataFrame(out, schema))
+        samples[method] = out
         log.info("%s MC: %s", method, results[method])
+
+    if prior_info is not None:      # paired draws: how much of full-space Δk each latent method carries
+        by = {m: np.array([r[2] for r in sorted(o, key=lambda r: r[1])])
+              for m, o in samples.items()}
+        dk_full = by["full"] - by["full"].mean()
+        for m in by:
+            if m == "full":
+                continue
+            dk = by[m] - by[m].mean()
+            results[m]["paired_with_full"] = {
+                "corr": float(np.corrcoef(dk, dk_full)[0, 1]),
+                "slope": float(dk @ dk_full / (dk_full @ dk_full)),
+                "std_ratio": float(dk.std() / dk_full.std()),
+                "rms_diff_over_full_std": float(np.sqrt(np.mean((dk - dk_full) ** 2)) / dk_full.std()),
+            }
 
     union = dfs[0]
     for d in dfs[1:]:
@@ -378,9 +549,12 @@ def run_uq(spark, meta, X: np.ndarray, energies: np.ndarray, compressors, raw_di
     union.write.mode("overwrite").partitionBy("method").parquet(out_uri)
 
     summary = {
-        "k_inf_nominal_original": k_orig, "k_inf_nominal_reconstructed": k_rec,
+        "fom": cfg.fom, "k_inf_nominal_original": k_orig, "k_inf_nominal_original_dilute": k_orig_dilute,
+        "k_inf_nominal_reconstructed": k_rec,
+        "sigma_p": base.get("sigma_p"),
         "latent": latent_info, "reactor_reconstruction": recon, "perturbed_rows": [f"{n}/MT{mt}" for n, mt in rows],
-        "nu_source": nu_src, "sigma_log10_full": base["sigma_f"],
+        "nu_source": nu_src, "sigma_log10_full": base["sigma_f"] if prior_info is None else None,
+        "prior": prior_info or {"kind": "synthetic"},
         "config": asdict(cfg) | {"flux": asdict(cfg.flux), "effective_batch_size": batch_size},
         "mc": results,
     }

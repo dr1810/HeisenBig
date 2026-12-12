@@ -33,7 +33,10 @@ docker/                ← Dockerfile, pinned requirements, HDFS image/config
 scripts/               ← download_endf.sh, download_point2025.sh, download_ace_sample.sh;
                          run_thin_e2e.sh (pipeline entry point)
 notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (stage 4 analysis),
-                         02_endf_vs_point2025 (MF=3 vs POINT2025 comparison)
+                         02_endf_vs_point2025 (MF=3 vs POINT2025 comparison),
+                         03_rrr_linear (resonance-window transform experiment),
+                         04_mf33_prior (ENDF covariances as the MC prior),
+                         05_shielded_fom (NR self-shielded k∞, a shape-sensitive FOM)
 src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in container)
   spark.py             ← get_spark(hdfs=...) SparkSession factory
   etl.py               ← stage 1: ENDF files → long Parquet (Spark, one task per file)
@@ -41,9 +44,12 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   compress.py          ← stage 2b: Compressor interface (encode/decode) + PCA baseline, split helpers
   autoencoder.py       ← stage 2b option: masked MLP autoencoder + Ray sweep over k (--compressor ae)
   uq.py                ← stage 3: k_inf figure of merit, reference flux, Spark MC (latent vs full)
+  covariance.py        ← stage 3 option: ENDF MF=33/MF=31 covariance prior (--prior mf33), sandwich rule
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
-tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline)
-docs/                  ← longer notes, e.g. endf_vs_point2025.md (data/compressor comparison)
+tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline),
+                         test_covariance.py (MF=33 prior)
+docs/                  ← longer notes: endf_vs_point2025.md (lab notes), experiments_report.md
+                         (report/slide-ready summary of all experiments), figures/ (PNGs it embeds)
 data/                  ← git-ignored. raw/, processed/, downloads/
 ```
 
@@ -235,8 +241,11 @@ Open:
   (⟨σc⟩ 6.94 b → 1.94 / 0.87 b). Cause: log-space models return ~10^mean(log σ), a geometric
   mean. Candidates: per-nuclide / per-region bases, a linear or variance-stabilised transform in
   the RRR, flux-weighted AE loss. Details: docs/endf_vs_point2025.md.
-- MC prior: anchored latent std exceeds full-space std on POINT2025 (+24 % PCA, +56 % AE), so the
-  answer depends on the perturbation prior → replace the synthetic kernel by MF=33 covariances.
+- Resonance shapes: under the shielded FOM no compressor is right for the right reason. Window-mean
+  PCA is −9 to −33 % in k∞. Log-PCA is ~±5 %, but only by cancellation (U-238 σc −32 to −37 %).
+  Candidates: per-nuclide or per-resonance bases, compressing the shielded flux-weighted
+  quantity, a shape-aware loss for the AE.
+- The shielded k∞ (1.65) has a fixed spectrum shape and a homogenised cell, so it is still a proxy.
 - Multiple temperatures: only 293.6 K is wired into a run; `--temperature` picks one per run.
 
 Decisions (thin end-to-end pipeline, branch `feat/thin-e2e`, 2026-11-25):
@@ -334,3 +343,61 @@ Decisions (dense data, branch `feat/point2025`, 2026-12-07):
 - **Torch MC concurrency**: latent methods with a torch model use ≤ `torch_partitions` (4)
   Spark partitions. At N=20000, 10 concurrent workers each holding the AE crashed the JVM
   (12 GB VM). Seeds are per batch, so the results are unchanged.
+
+Decisions (resonance-window experiment, branch `feat/rrr-linear`, 2026-12-08):
+- **Tested a linear transform in the RRR window** (`compress.HybridPCACompressor`: linear σ/s in
+  1 eV–20 keV, log elsewhere, exact log10 s as latent coordinate 0). It removes the integral bias
+  (k=32: U-238 ⟨σc⟩ 7.00 b, k∞ 1.003), but its shape error is worse than log-PCA (L2 0.33 vs 0.24),
+  and its latent MC std is only 19 % of full space (relative changes land in resonance troughs).
+- **Control wins**: `compress.WindowMeanPCACompressor` (log-PCA + exact window mean, decoded
+  window rescaled). It is equal or better on the integral (k=64: collapse 0.005, k∞ 0.997) and
+  best on shape (L2 0.205). The stored integral is the fix, not linearity. This is the preferred
+  direction. It is not wired into the pipeline yet; the experiment lives in `notebooks/03_rrr_linear.ipynb`.
+- Neither reproduces resonance shapes (window L2 0.76–0.97): fine for the one-group k∞ proxy, but
+  not for energy-resolved sensitivities.
+
+Decisions (physical MC prior, branch `feat/mf33-prior`, 2026-12-12):
+- **`--prior mf33`** (`covariance.py`) replaces the synthetic kernel with the evaluated relative
+  covariances. The perturbed rows (U-235/U-238 σf, σc; H-1/O-16 σc) come from MF=33, and ν̄_total of
+  U-235/U-238 from MF=31 (as MT456 prompt; delayed < 1.6 % of ν̄, negligible). Cross-reaction and
+  cross-material (MAT1 ≠ 0) blocks are included when both sides are parameters. Covariances are
+  read from the ENDF files (`--cov-dir`); POINT2025 has none, but it is the same evaluation.
+- **Own parser** for MF=31/33 sections, using endf's record readers: endf 0.1.12 drops the last
+  pairs of LB 0–4 records. Supported: LB 1, 2, 5 (LS 0/1), 6; others are skipped with a warning
+  (none occur for the reactor rows).
+- **Grids**: each parameter uses the union of all boundaries touching its nuclide (U-235: 717
+  groups, 3,027 in total). Blocks are expanded exactly onto them. PSD repair clips negative
+  eigenvalues (0.19 % of the trace).
+- **Sampling** is log-normal: ln m ~ N(−diag Σ/2, Σ), Σ = ln(1 + C), so E[m] = 1 and Cov(m) = C.
+  A grid point takes its group's multiplier.
+- **Paired design**: under `mf33`, every method uses the same draws (one seed code).
+  - `full` applies them to the original curves.
+  - `latent_*` encodes and decodes the perturbed curve. `_anchored` variants are always added.
+  - The summary records the correlation, slope and std ratio of each latent method's Δk against `full`.
+  - ν̄ is not compressed, so `--prior-no-nubar` gives the fair σ-only comparison.
+  - Outputs: `uq_summary_mf33[_xs].json`, `uq/samples_mf33[_xs]`. The synthetic results are kept.
+- **Result (POINT2025)**:
+  - k∞ uncertainty: first order 0.752 %, MC 0.756 % (σ-only: 0.610 / 0.614 %). That is 1.8× the
+    synthetic prior.
+  - Variance split: U-238 σc 52 % (mostly resonance region), U-235 ν̄ 34 %, U-235 σf 13 %.
+  - PCA k=64 latent: corr 0.92–0.94, slope ≈ 1, std +6 %.
+  - AE k=8 latent: corr 0.30–0.38, std 2.5–3×, so its encoder is unstable under small perturbations.
+
+Decisions (shape-sensitive FOM, branch `feat/mf33-prior`, 2026-12-12):
+- **`--fom shielded`** (`uq.shielding_factor`): NR self-shielding in the homogenised mixture,
+  φ = φ_ref·Σ_ref/Σ_t for 0.625 eV–1 MeV.
+  - Σ_t uses the MT1 totals of the 4 nuclides. Σ_ref keeps the H/O totals and puts constant σ_p
+    for U-235/U-238 (median elastic σ over 1 eV–10 keV: 11.7 / 10.5 b).
+  - A constant Σ_p over all energies was tried first and rejected: it inflated the fast flux
+    (H σ_t falls) and halved ⟨σf,U235⟩.
+  - Perturbed σf/σc shift Σ_t, so the weights are per sample.
+  - Plain latent methods use the reconstructed MT1 totals; anchored and full use the originals.
+- **Sensitivities** for the sandwich rule: `uq.fom_sensitivities` (central differences through the
+  FOM, chunks of 64 groups). For the dilute FOM they match the analytic ones (test).
+- **Output names** get a `_shielded` suffix, so the default (`dilute`) results are kept.
+- **Result (POINT2025)**:
+  - k∞ 1.005 → 1.651, U-238 ⟨σc⟩ 6.94 → 1.31 b.
+  - mf33 uncertainty 0.490 % (MC 0.492 %); σ-only 0.217 %.
+  - Variance split: U-235 ν̄ 80 %, U-235 σf 9 %, U-238 σc 5.5 %, H-1 σc 4.7 %.
+  - Paired PCA latent: corr 0.998 / 0.992 (σ+ν̄ / σ only). AE: 0.905 / 0.652.
+

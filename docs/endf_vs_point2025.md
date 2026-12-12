@@ -1,6 +1,6 @@
 # ENDF MF=3 vs POINT2025: data, compressors and UQ
 
-The same ENDF/B-VIII.1 evaluation in two forms, run through the same pipeline. All numbers come from the two full runs below. The tables and figures are reproduced by `notebooks/02_endf_vs_point2025.ipynb`, and the figures are saved to `data/processed/figures/endf_vs_point2025_*.png`.
+The same ENDF/B-VIII.1 evaluation in two forms, run through the same pipeline. All numbers come from the two full runs below. The tables and figures are reproduced by `notebooks/02_endf_vs_point2025.ipynb`, and the figures are saved to `data/processed/figures/endf_vs_point2025_*.png` (copies used by the report: `docs/figures/`). For a report/slide-ready version of all experiments, see [`experiments_report.md`](experiments_report.md).
 
 ```bash
 bash scripts/run_thin_e2e.sh --compressor ae --latent-anchor                  # ENDF MF=3  → data/processed/
@@ -116,3 +116,20 @@ All methods are calibrated to the same ~0.75 % RMS relative perturbation of σ.
 5. Replace the synthetic full-space kernel with MF=33 covariances, since §4 shows the prior drives the std.
 
 Caveat: k∞ is an infinite-dilution one-group proxy, with no resonance self-shielding and an analytic flux. It is not a reactor-physics result.
+
+## 7. Follow-up: a linear transform in the resonance region (`notebooks/03_rrr_linear.ipynb`)
+
+This tests whether linear features in the resonance window (1 eV–20 keV) fix the geometric-mean bias of §3. All variants use the same latent budget k and the same held-out split, on POINT2025.
+
+| k = 32 | held-out L2 median | collapse median / p90 | U-238 ⟨σc⟩ (true 6.94 b) | k∞ reconstructed (true 1.005) | anchored MC std (full: 0.0041) |
+|---|---|---|---|---|---|
+| log-PCA | 0.242 | 0.083 / 0.452 | 0.90 b | 1.740 | 0.0052 |
+| linear window, β = 0.25 (`HybridPCACompressor`) | 0.334 | 0.009 / 0.085 | 7.00 b | 1.003 | **0.0008** |
+| log + exact window mean (`WindowMeanPCACompressor`) | **0.234** | **0.008 / 0.051** | 6.92 b | 1.020 | 0.0051 |
+
+(At k = 64 the control is better still: L2 0.205, collapse 0.005 / 0.034, U-238 6.94 b, k∞ 0.997.)
+
+- **The integral bias goes away, but not because of the linear transform.** It goes away because the window mean is stored exactly as one latent coordinate (on the log grid with a 1/E flux, that mean *is* the window's share of ⟨σ⟩). The control keeps log features plus that coordinate, and it is equal or better on every metric, including shape.
+- **The linear latent space is a poor UQ space.** At the calibrated 0.75 % RMS perturbation, its k∞ std is only 19 % of full space, because relative changes land in the troughs between resonances.
+- **No variant reproduces resonance shapes** (window L2 0.76–0.97). Integrals are right, shapes are smeared. That is enough for the one-group k∞ proxy, but not for self-shielding or energy-resolved sensitivities.
+- **Recommendation:** use `WindowMeanPCACompressor` (window 1 eV–20 keV or 0.5 eV–100 keV). Next, generalise it to several bands with exact means (multigroup-preserving) and wire it into the pipeline as a compressor option.

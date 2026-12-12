@@ -88,7 +88,7 @@ The AE plateaus at a median of about 0.21 for every k ∈ {8…64}, so the selec
 
 ### Dense data: POINT2025 (`--source point`)
 
-NNDC's POINT2025 is the same ENDF/B-VIII.1 evaluation with the resonances reconstructed into pointwise σ(E) and Doppler-broadened (here 293.6 K). Stage 1 reads it unchanged: same Spark job, same long schema, with `source='point'` and the real temperature. Stage 2 bin-averages each curve onto the grid instead of point-sampling it, which would alias the narrow resonances. **Full comparison: [docs/endf_vs_point2025.md](docs/endf_vs_point2025.md)** (notebook `02_endf_vs_point2025.ipynb`).
+NNDC's POINT2025 is the same ENDF/B-VIII.1 evaluation with the resonances reconstructed into pointwise σ(E) and Doppler-broadened (here 293.6 K). Stage 1 reads it unchanged: same Spark job, same long schema, with `source='point'` and the real temperature. Stage 2 bin-averages each curve onto the grid instead of point-sampling it, which would alias the narrow resonances. **Full comparison: [docs/endf_vs_point2025.md](docs/endf_vs_point2025.md)** (notebook `02_endf_vs_point2025.ipynb`). A report- and slide-ready write-up of all experiments, including the resonance-window test, is in **[docs/experiments_report.md](docs/experiments_report.md)**.
 
 | Full run, 558 materials | ENDF MF=3 | POINT2025 293.6 K |
 |---|---|---|
@@ -102,6 +102,20 @@ NNDC's POINT2025 is the same ENDF/B-VIII.1 evaluation with the resonances recons
 - **Both compressors lose the U-238 capture resonances** (⟨σc⟩ 6.94 b → 1.94 b with PCA, 0.87 b with the AE). Averaging log σ yields a geometric mean, far below ∫σ dE. That is why k∞ from reconstructed curves is +50–75 % too high.
 - **`--latent-anchor`** centres latent MC on the original curves, so the latent space only supplies the perturbation directions. Its mean matches the original nominal within 0.0003 on both datasets.
 - k∞ is an infinite-dilution proxy: it has no resonance self-shielding and uses an analytic flux.
+
+**Physical prior (`--prior mf33`).** Stage 3 can sample the evaluated ENDF covariances (MF=33 cross sections, MF=31 ν̄) instead of the synthetic kernel:
+
+```bash
+docker compose exec dev python -m heisenbig.pipeline --source point --compressor ae --uq-only --prior mf33
+```
+
+On POINT2025, the k∞ uncertainty is ≈ 750 pcm (first order 0.752 %, MC 0.756 %). It is driven by U-238 capture (52 % of the variance), U-235 ν̄ (34 %) and U-235 fission (13 %). Every method shares the same draws, so each latent space is compared sample by sample: PCA k=64 follows the full-space Δk (corr 0.94, slope 1.00), while the AE does not (corr 0.38). Details: [docs/experiments_report.md](docs/experiments_report.md) §7, `notebooks/04_mf33_prior.ipynb`.
+
+**Shape-sensitive figure of merit (`--fom shielded`).** The infinite-dilution k∞ only sees curve integrals. `--fom shielded` self-shields the flux with the narrow-resonance approximation (φ ∝ Σ_ref/Σ_t inside resonances), so k∞ depends on resonance shapes. This moves U-238 ⟨σc⟩ from 6.94 to 1.31 b and k∞ from 1.005 to 1.651.
+- **Uncertainty:** with `--prior mf33` it is 490 pcm, dominated by U-235 ν̄ (80 %).
+- **Compressors:** an integral-preserving one that looked exact under infinite dilution is off by 9–33 %.
+
+Details: [docs/experiments_report.md](docs/experiments_report.md) §8, `notebooks/05_shielded_fom.ipynb`.
 
 **Limitations of this version**
 - **With `--source endf`, absolute k∞ is not physical.** ENDF MF=3 holds only a background in the resolved resonance region. U-235 fission and capture are exactly zero below 2.24 keV, so thermal fission is missing entirely. Use `--source point` for the resonances.
