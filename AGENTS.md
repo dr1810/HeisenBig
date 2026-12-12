@@ -40,7 +40,8 @@ notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (sta
                          06_library_uq (the project claim tested on the whole library),
                          07_error_bars (repeats over seeds/splits, bootstrap CIs),
                          08_energy_sensitivity (stage 4: sensitivity profiles, latent energy resolution),
-                         09_scale_up (5 temperatures, Spark scaling, Doppler coefficient)
+                         09_scale_up (5 temperatures, Spark scaling, Doppler coefficient),
+                         10_reactivity_coefficients (UQ of the Doppler and void coefficients)
 src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in container)
   spark.py             ← get_spark(hdfs=...) SparkSession factory
   etl.py               ← stage 1: ENDF files → long Parquet (Spark, one task per file)
@@ -52,6 +53,7 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   library_uq.py        ← stage 3c: library-wide UQ (every curve's 3-group QoIs, full vs latent, Spark)
   sensitivity.py       ← stage 4: energy-resolved "+0.5 % at E" sensitivities of k∞ (full vs latent, Spark)
   multitemp.py         ← scale-up: several POINT2025 temperatures in one run, Doppler coefficient
+  coefficients.py      ← nuclear-data uncertainty of the Doppler and void coefficients (balance FOM)
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline),
                          test_covariance.py (MF=33 prior)
@@ -239,7 +241,8 @@ Wide table (`xs_wide/`): one row per (nuclide, MT) with metadata + `n_points` + 
 ## 8. Open questions / decisions log
 
 Open:
-- UQ figure of merit: k∞ proxy vs real transport (OpenMC). *Undecided.*
+- UQ figure of merit: k∞ proxies (dilute / shielded / balance) vs real transport (OpenMC). The
+  balance FOM gets the coefficient signs right; a transport solve is out of scope for now.
 - Cluster target: local Docker for dev; course cluster (Dataproc/HPC) for scale runs. *TBD.*
 - Compressor: the masked AE beats PCA on reconstruction (below), but its nominal k∞ bias is
   larger (−0.061 vs PCA +0.038) because it underestimates the flux-weighted U-238 σf and σc.
@@ -476,4 +479,27 @@ Decisions (scale-up, branch `feat/scale-up`, 2026-12-12):
   - Doppler coefficient (fuel at T, moderator at 293.6 K, shielded): −0.91 / −0.75 / −0.66 pcm/K
     for 293.6→600→900→1200 K, ≈ −20/√T. Infinite dilution gives ≈ 0.
   - PCA bases: the 293.6 K basis is 14–42 % low; the all-T basis gets the wrong sign.
+
+Decisions (reactivity coefficients, branch `feat/reactivity-coefficients`, 2026-12-12):
+- **`--fom balance`** (`uq.balance_kinf`): infinite-medium slowing-down balance.
+  - Watt source; per-bin absorption 1 − exp(−Σ_aΣ_p/(ξΣ_pΣ_t)·Δu); survivors are absorbed in a thermal
+    Maxwellian below 0.625 eV; k = Σ absorbed · νΣ_f/Σ_a (exact neutron balance).
+  - ξ: H 1, O 0.120, U 0.0084.
+  - Why it is needed: the fixed-spectrum FOMs give a *positive* void coefficient (dilute +31, shielded
+    +52 pcm/%void) because removing water only removes H capture.
+  - Nominal k∞ 1.40 (293.6 K).
+- **`coefficients.py`**:
+  - α_D: fuel 600 → 900 K. α_V: water density −10 %. Moderator cross sections at 293.6 K.
+  - Prior: MF=33/31, plus moderator elastic (H-1 MT2; O-16 MT2 invalid). An elastic perturbation also
+    moves σ_t.
+  - 2,000 paired samples; one draw is applied to all three states.
+  - Spark: one task per 50 samples. Sandwich check from generic finite-difference sensitivities.
+- **Result (balance FOM)**:
+  - α_D = −2.70 ± 0.022 pcm/K (0.8 %); α_V = −62.2 ± 1.3 pcm/%void (2.1 %); k∞ ± 507 pcm (0.5 %).
+  - States correlate at 0.9994–0.9999, so data errors cancel in the coefficients.
+  - Uncertainty owners: k∞ U-235 ν̄ (70 %); α_D U-238 σc (54 %); α_V H-1 σc + elastic (~58 % with their
+    correlation).
+  - Without H elastic, σ(α_V) is 14 % low.
+  - PCA latent: std ratio 1.00–1.01, corr 0.99.
+  - FOM choice changes α_D 4× and the sign of α_V: model form ≫ nuclear data.
 
