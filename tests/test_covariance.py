@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from heisenbig import compress, covariance as cv, grid, uq
@@ -30,6 +32,13 @@ def _toy_prior(cov):
     e = np.array([1e-5, 1.0, 2e7])
     return cv.Prior([("U235", 18), ("U235", 102)], [e, e], np.asarray(cov, float),
                     {"params": ["U235/MT18", "U235/MT102"]})
+
+
+def test_lb8_variance_scales_with_group_width():
+    """ENDF-6 LB=8: a group of width ΔE_g inside interval k gets F_k·ΔE_k/ΔE_g, uncorrelated."""
+    e, f = np.array([1.0, 3.0, 5.0]), np.array([0.01, 0.04])
+    B = cv._expand_lb8(e, f, np.array([1.0, 2.0, 3.0, 5.0]))
+    np.testing.assert_allclose(B, np.diag([0.01 * 2 / 1, 0.01 * 2 / 1, 0.04 * 2 / 2]))
 
 
 def test_lognormal_sampling_reproduces_relative_covariance():
@@ -78,7 +87,7 @@ def test_parser_reads_full_lb1_records():
 
     mat = read_material(RAW / "n-092_U_235.endf")
     subs = cv._parse_section(mat.section_text[31, 456])
-    lb1 = [b for s in subs for b in s["blocks"] if np.count_nonzero(b[2] - np.diag(np.diag(b[2]))) == 0
+    lb1 = [b for s in subs for b in s["blocks"] if not b[3] and np.count_nonzero(b[2] - np.diag(np.diag(b[2]))) == 0
            and b[2].shape[0] > 2]
     assert lb1 and lb1[0][0].size == 30 and lb1[0][2].shape == (29, 29)
 
@@ -177,3 +186,54 @@ def test_point2025_shielded_fom_with_mf33_prior(tmp_path):
     assert summ["k_inf_nominal_original"] > summ["k_inf_nominal_original_dilute"] + 0.2
     assert 0 < summ["prior"]["sandwich"]["rel_std"] < 0.02
     assert s["stages"]["3_uq_mf33_shielded"]["fom"] == "shielded"
+
+
+# ---------------------------------------------------------------------------
+# library-wide UQ (heisenbig.library_uq)
+# ---------------------------------------------------------------------------
+class _IdentityCompressor:
+    """Lossless 'compressor' (features in, features out) for checking the latent path."""
+    k = 1
+
+    def encode(self, xs):
+        return compress.to_features(xs)
+
+    def decode(self, z):
+        return compress.from_features(z)
+
+
+def test_qoi_weights_average_within_groups():
+    from heisenbig import library_uq as lu
+
+    e = grid.Grid(n=300).energies
+    W = lu.qoi_weights(e, uq.reference_flux(e))
+    np.testing.assert_allclose(W.sum(1), 1.0)
+    np.testing.assert_allclose(np.full(300, 7.0) @ W.T, 7.0)          # constant σ → same in every group
+    assert (W > 0).sum(0).max() == 1                                   # groups do not overlap
+
+
+@needs_endf
+def test_library_task_full_matches_sandwich_and_lossless_latent_is_exact():
+    from heisenbig import library_uq as lu
+
+    e = grid.Grid(n=400).energies
+    rows = np.vstack([np.full(400, 20.0), np.full(400, 0.3) / np.sqrt(e / 0.0253)])   # H-1 MT2, MT102 (1/v)
+    cfg = lu.LibraryUQConfig(n_samples=3000, batch=500)
+    ctx = {"W": lu.qoi_weights(e, uq.reference_flux(e)), "energies": e, "cov_dir": str(RAW),
+           "models": {"id": _IdentityCompressor()}, "in_train": {}, "cfg": asdict(cfg)}
+    recs = lu.nuclide_task("H1", [2, 102], rows, ctx)
+    df = pd.DataFrame(recs)
+    full = df[df.method == "full"]
+    assert full.cov_status.eq("ok").all()
+    rel = full["std"] / full.nominal
+    np.testing.assert_allclose(rel, full.sandwich_rel_std, rtol=0.08)    # 3000 samples: ~1.3 % noise
+    lat = df[df.method == "id"]
+    assert lat["corr"].min() > 0.999999 and np.allclose(lat["std"].to_numpy(), full["std"].to_numpy(), rtol=1e-6)
+
+
+@needs_endf
+def test_grossly_invalid_covariance_is_left_unperturbed():
+    prior = cv.build_prior(RAW, [("O16", 2), ("O16", 102)], ())
+    assert [x["param"] for x in prior.info["invalid"]] == ["O16/MT2"]
+    e, s = prior.rel_std(("O16", 2))
+    assert not s.any() and prior.rel_std(("O16", 102))[1].max() > 0
