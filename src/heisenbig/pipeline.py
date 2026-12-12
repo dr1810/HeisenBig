@@ -102,7 +102,7 @@ def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: in
     summary["stages"]["3_uq" + tag] = {
         "k_inf_original": s3["k_inf_nominal_original"],
         "k_inf_reconstructed": s3["k_inf_nominal_reconstructed"],
-        "mc": s3["mc"], "latent_anchor": cfg.latent_anchor, "prior": cfg.prior, "seconds": round(time.perf_counter() - t, 1)}
+        "mc": s3["mc"], "latent_anchor": cfg.latent_anchor, "prior": cfg.prior, "fom": cfg.fom, "seconds": round(time.perf_counter() - t, 1)}
 
     summary["total_seconds"] = round(time.perf_counter() - t_all, 1)
     (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=1))
@@ -110,10 +110,9 @@ def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: in
 
 
 def _prior_tag(cfg: uq.UQConfig) -> str:
-    """Output-name suffix, so physical-prior runs sit next to the synthetic ones."""
-    if cfg.prior == "synthetic":
-        return ""
-    return f"_{cfg.prior}" + ("" if cfg.prior_nubar else "_xs")
+    """Output-name suffix, so physical-prior / shielded-FOM runs sit next to the default ones."""
+    tag = "" if cfg.prior == "synthetic" else f"_{cfg.prior}" + ("" if cfg.prior_nubar else "_xs")
+    return tag + ("" if cfg.fom == "dilute" else f"_{cfg.fom}")
 
 
 def _rerun_uq(spark, raw_dir, out_dir: Path, uri: dict, n_samples: int, uq_cfg) -> dict:
@@ -131,7 +130,7 @@ def _rerun_uq(spark, raw_dir, out_dir: Path, uri: dict, n_samples: int, uq_cfg) 
     summary["stages"]["3_uq" + tag] = {
         "k_inf_original": s3["k_inf_nominal_original"],
         "k_inf_reconstructed": s3["k_inf_nominal_reconstructed"],
-        "mc": s3["mc"], "latent_anchor": cfg.latent_anchor, "prior": cfg.prior, "uq_only_rerun": True,
+        "mc": s3["mc"], "latent_anchor": cfg.latent_anchor, "prior": cfg.prior, "fom": cfg.fom, "uq_only_rerun": True,
         "seconds": round(time.perf_counter() - t, 1)}
     (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=1))
     return summary
@@ -201,6 +200,9 @@ def main(argv=None):
                     help="ENDF-6 files with the covariances (--prior mf33)")
     ap.add_argument("--prior-no-nubar", action="store_true",
                     help="--prior mf33: perturb cross sections only, not ν̄ (outputs *_mf33_xs)")
+    ap.add_argument("--fom", choices=["dilute", "shielded"], default="dilute",
+                    help="k_inf proxy: infinite dilution, or NR self-shielded flux (sees resonance shapes; "
+                         "outputs *_shielded)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         datefmt="%H:%M:%S")
@@ -217,7 +219,7 @@ def main(argv=None):
     # point (N=20000): the AE has ~41 M parameters, ~14 s/epoch on 2 threads, so sweep fewer k
     ae_ks = a.ae_ks or ([4, 8] if a.quick else [8, 32] if point else [8, 16, 32, 64])
     uq_cfg = uq.UQConfig(n_samples=n_samples, latent_anchor=a.latent_anchor, prior=a.prior, cov_dir=a.cov_dir,
-                         prior_nubar=not a.prior_no_nubar)
+                         prior_nubar=not a.prior_no_nubar, fom=a.fom)
     summary = run(raw_dir, out, nuclides, n_grid, n_samples, a.k, a.hdfs, uq_cfg=uq_cfg,
                   compressor=a.compressor, ae_cfg=ae_cfg, ae_ks=ae_ks,
                   grid_mode="average" if point else "point", uq_only=a.uq_only)

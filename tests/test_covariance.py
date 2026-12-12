@@ -110,3 +110,70 @@ def test_quick_end_to_end_with_mf33_prior(tmp_path):
     assert set(s["stages"]["3_uq_mf33"]["mc"]) == {"full", "latent_pca", "latent_pca_anchored"}
     assert summ["prior"]["sandwich"]["rel_std"] > 0
     assert -1 <= summ["mc"]["latent_pca_anchored"]["paired_with_full"]["corr"] <= 1
+
+
+# ---------------------------------------------------------------------------
+# shape-sensitive figure of merit (fom="shielded")
+# ---------------------------------------------------------------------------
+def _shield_ctx(e, xs, tot, fom):
+    phi = np.ones_like(e) / e
+    return {"rows": [("U235", 18), ("U238", 102)], "nu": {"U235": 2.4}, "densities": {"U235": 1e-3, "U238": 2e-2, "H1": 4e-2},
+            "w": uq.collapse_weights(e, phi), "fom": fom, "energies": e, "phi_dE": phi * uq.trapz_weights(e),
+            "sigma_p": {"U235": 10.0, "U238": 10.0}, "tot_base": tot, "xs_base": xs}
+
+
+def test_shielded_fom_sees_resonance_shape_not_only_integral():
+    """Same flux-weighted ⟨σc⟩ for U-238, once as a narrow tall resonance and once smeared:
+    infinite dilution cannot tell them apart, self-shielding can."""
+    e = np.logspace(-2, 5, 4000)
+    w = uq.collapse_weights(e, np.ones_like(e) / e)
+    peak = np.where(np.abs(np.log(e / 30.0)) < 0.01, 5000.0, 0.0) + 0.5
+    flat = np.where(np.abs(np.log(e / 30.0)) < 0.5, 1.0, 0.0)
+    flat = 0.5 + flat * ((peak - 0.5) @ w) / (flat @ w)              # equal ⟨σc⟩ under dilute weights
+    sf = np.full_like(e, 50.0)
+    out = {}
+    for name, sc in (("peak", peak), ("flat", flat)):
+        xs = np.vstack([sf, sc])
+        tot = {"U235": sf + 10.0, "U238": sc + 10.0, "H1": np.full_like(e, 20.0)}
+        out[name] = {f: float(uq._fom_from_rows(xs[None], _shield_ctx(e, xs, tot, f))[0]) for f in ("dilute", "shielded")}
+    assert out["peak"]["dilute"] == pytest.approx(out["flat"]["dilute"], rel=1e-9)
+    assert out["peak"]["shielded"] > out["flat"]["shielded"] * 1.05     # the tall peak shields itself
+    assert out["peak"]["shielded"] > out["peak"]["dilute"]
+
+
+def test_shielding_factor_is_one_between_resonances():
+    e = np.logspace(-3, 7, 500)
+    dens, sp = {"U238": 1e-2, "H1": 4e-2}, {"U238": 10.0}
+    tot = {"U238": np.full_like(e, 10.0), "H1": np.full_like(e, 20.0)}
+    np.testing.assert_allclose(uq.shielding_factor(e, tot, dens, sp), 1.0)
+    tot["U238"] = tot["U238"] + np.where(np.abs(e - 100) < 5, 1e4, 0.0)
+    f = uq.shielding_factor(e, tot, dens, sp)
+    assert f[np.abs(e - 100) < 5].max() < 0.01 and f[e < 0.6].min() == 1.0
+
+
+def test_numeric_sensitivities_match_analytic_for_dilute_fom():
+    e = grid.Grid(n=80).energies
+    xs = np.vstack([np.full(80, 2.0), np.full(80, 1.0)])
+    xs[:, e < 1.0] *= 3.0
+    prior = _toy_prior(np.diag([1e-4, 4e-4, 2.5e-3, 9e-4]))
+    rows, nu, dens = [("U235", 18), ("U235", 102)], {"U235": np.full(80, 2.4)}, {"U235": 1.0}
+    w = uq.collapse_weights(e, np.ones_like(e))
+    ctx = {"rows": rows, "nu": nu, "densities": dens, "w": w, "xs_orig": xs,
+           "prior_map": [(0, prior.grid_index(e)[0]), (1, prior.grid_index(e)[1])]}
+    np.testing.assert_allclose(uq.fom_sensitivities(ctx, 4),
+                               cv.kinf_sensitivities(prior, e, xs, rows, nu, dens, w), rtol=1e-5, atol=1e-9)
+
+
+@pytest.mark.skipif(not (DATA / "raw/point2025/293.6K/ZA092238").exists(), reason="run scripts/download_point2025.sh first")
+def test_point2025_shielded_fom_with_mf33_prior(tmp_path):
+    from heisenbig import pipeline
+
+    out = tmp_path / "out"
+    cfg = uq.UQConfig(n_samples=40, batch_size=20, prior="mf33", cov_dir=str(RAW), fom="shielded")
+    s = pipeline.run(str(DATA / "raw/point2025/293.6K"), str(out), nuclides=["U235", "U238", "H1", "O16"],
+                     n_grid=2000, n_samples=40, uq_cfg=cfg, grid_mode="average")
+    summ = json.loads((out / "uq_summary_mf33_shielded.json").read_text())
+    # self-shielding removes most U-238 resonance capture → k_inf rises well above infinite dilution
+    assert summ["k_inf_nominal_original"] > summ["k_inf_nominal_original_dilute"] + 0.2
+    assert 0 < summ["prior"]["sandwich"]["rel_std"] < 0.02
+    assert s["stages"]["3_uq_mf33_shielded"]["fom"] == "shielded"

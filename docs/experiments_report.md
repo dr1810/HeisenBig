@@ -6,11 +6,12 @@ This file collects the experiments run after the thin end-to-end pipeline, in a 
 - diagnosing the bias in k∞;
 - anchoring the latent Monte Carlo;
 - testing a linear transform in the resonance region;
-- replacing the synthetic MC prior with the evaluated ENDF covariances (MF=33/MF=31).
+- replacing the synthetic MC prior with the evaluated ENDF covariances (MF=33/MF=31);
+- a figure of merit that sees resonance shapes (narrow-resonance self-shielding).
 
-Each section has a **key message**, the numbers, and the figure to use. §9 gives a suggested slide outline.
+Each section has a **key message**, the numbers, and the figure to use. §10 gives a suggested slide outline.
 
-All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb` and `notebooks/04_mf33_prior.ipynb`.
+All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb` and `notebooks/05_shielded_fom.ipynb`.
 
 ---
 
@@ -37,6 +38,9 @@ All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`
    - First-order (sandwich) 0.752 % and Monte Carlo 0.756 % agree.
    - Drivers: U-238 capture 52 % of the variance (mostly in the resonance region), U-235 ν̄ 34 %, U-235 fission 13 %.
    - The PCA latent space (k=64) follows the physical perturbations sample by sample (corr 0.94, slope 1.00). The AE latent space does not: corr 0.38, and its spread is 2.5× too large.
+7. **A figure of merit that sees resonance shapes changes both conclusions.** It uses narrow-resonance (NR) self-shielding.
+   - The integral-preserving compressor that looked perfect under infinite dilution (k∞ error < 2 %) is off by 9–33 %. No compressor keeps resonance shapes.
+   - Self-shielding removes most U-238 resonance capture (6.94 → 1.31 b). The k∞ uncertainty drops to ≈ 490 pcm, with U-235 ν̄ at 80 % of the variance and U-238 capture at only 5.5 %.
 
 ---
 
@@ -349,7 +353,91 @@ Share of the k∞ variance, by reaction and energy region (thermal < 0.625 eV < 
 
 ---
 
-## 8. Big-data view: cost of the dense data
+## 8. Experiment G — a figure of merit that sees resonance shapes
+
+**Problem:** the infinite-dilution one-group k∞ only sees curve *integrals* ⟨σ⟩.
+- So `WindowMeanPCACompressor` passes (§6), even though it smears every resonance.
+- With no self-shielding, it also over-counts U-238 resonance capture. That inflates its weight in the uncertainty (§7).
+
+**FOM `shielded`** (`uq.shielding_factor`, `--fom shielded`) uses the narrow-resonance (NR) approximation in the homogenised mixture:
+
+  φ(E) = φ_ref(E) · Σ_ref(E) / Σ_t(E)   for 0.625 eV < E < 1 MeV, else φ_ref(E)
+
+- Σ_t uses the MT1 totals of U-235, U-238, H-1 and O-16.
+- Σ_ref keeps the moderator totals and replaces the uranium totals by a constant potential scattering σ_p: the median elastic σ over 1 eV–10 keV, which is 11.7 b for U-235 and 10.5 b for U-238.
+- The factor is therefore ≈ 1 between resonances and dips inside them, down to 0.01 at the big U-238 resonances.
+- Perturbing σf/σc changes Σ_t by the same amount, so the collapse weights are per sample.
+- For sensitivities, the sandwich rule uses central finite differences through the same FOM (`uq.fom_sensitivities`). The dilute FOM keeps its analytic form, and a test checks that both agree.
+
+![flux](figures/shielded_flux.png)
+
+| One-group ⟨σ⟩ [b] | infinite dilution | NR self-shielded |
+|---|---|---|
+| U-235 (n,f) | 139.6 | 140.2 |
+| U-235 (n,γ) | 26.1 | 26.0 |
+| U-238 (n,γ) | **6.94** | **1.31** |
+| k∞ (original curves) | 1.005 | 1.651 |
+
+**Caveat:** 1.65 is still a proxy. The spectrum shape (thermal/slowing-down/fission fractions) is fixed and does not react to absorption, and the cell is homogenised. A real 4 % UO₂ lattice has a lower k∞. The FOM is used here to *compare methods*, as before.
+
+### 8.1 Which compressors reproduce k∞?
+
+The totals (MT1) are reconstructed with the same model, since Σ_t enters the flux.
+
+| Reconstructed curves | k∞ error, dilute | k∞ error, shielded | U-238 ⟨σc⟩ shielded (true 1.31 b) |
+|---|---|---|---|
+| log-PCA k=16 | +72.1 % | +4.8 % | 0.82 b |
+| log-PCA k=32 | +73.2 % | +5.7 % | 0.89 b |
+| log-PCA k=64 | +37.7 % | −5.3 % | 1.78 b |
+| window-mean PCA k=16 | −2.1 % | **−33.1 %** | 5.67 b |
+| window-mean PCA k=32 | +1.5 % | **−28.0 %** | 5.08 b |
+| window-mean PCA k=64 | −0.8 % | **−9.2 %** | 2.24 b |
+| AE k=8 | +74.2 % | +6.1 % | 0.87 b |
+
+![compressors](figures/shielded_compressors.png)
+
+**Key message:** keeping integrals is not enough.
+- **The window-mean compressor fails the shielded FOM.** It was the best on the integral-only FOM, but its smeared resonances are not self-shielded, so it over-counts U-238 capture by 1.7–4.3×.
+- **Log-PCA's small shielded k∞ error (~5 %) is a cancellation, not a success.**
+  - Its geometric-mean bias flattens resonance peaks, which acts roughly like self-shielding.
+  - U-238 capture is still 32–37 % too low at k = 16–32.
+  - The error does not shrink steadily as k grows (k=64 flips sign).
+- **No compressor reproduces resonance shapes well enough for a shape-sensitive FOM.** This is the open problem for stage 2.
+
+### 8.2 Uncertainty with the ENDF covariances: dilute vs shielded
+
+| | dilute | shielded |
+|---|---|---|
+| k∞ rel. std, first order / MC (σ and ν̄) | 0.752 % / 0.756 % | **0.490 % / 0.492 %** |
+| k∞ rel. std, first order / MC (σ only) | 0.610 % / 0.614 % | **0.217 % / 0.218 %** |
+| share of variance: U-238 (n,γ) | 51.8 % | 5.5 % |
+| share of variance: U-235 ν̄ | 34.0 % | **80.0 %** |
+| share of variance: U-235 (n,f) | 13.2 % | 9.3 % |
+| share of variance: H-1 (n,γ) | 0.7 % | 4.7 % |
+
+![contributions](figures/shielded_contributions.png)
+
+- **Self-shielding cuts the U-238 capture contribution from 541 to 115 pcm.** The resonance region, where its covariance lives, is weighted by a depressed flux.
+- **U-235 ν̄ then dominates** at 439 pcm. Its contribution does not depend on the flux shape.
+- **The infinite-dilution proxy therefore overstated the total uncertainty by ~1.5×,** and it got the ranking wrong.
+
+Paired latent vs full space, physical prior:
+
+| Run | latent PCA k=64 anchored: corr / slope / std ratio | latent AE k=8 anchored: corr / slope / std ratio |
+|---|---|---|
+| dilute, σ and ν̄ | 0.945 / 1.00 / 1.06 | 0.381 / 0.95 / 2.49 |
+| **shielded, σ and ν̄** | **0.998 / 1.00 / 1.00** | 0.905 / 1.00 / 1.10 |
+| dilute, σ only | 0.922 / 0.98 / 1.06 | 0.301 / 0.90 / 2.99 |
+| **shielded, σ only** | **0.992 / 1.01 / 1.02** | 0.652 / 0.93 / 1.43 |
+
+- **With the shielded FOM, the PCA latent space carries 98 % of the per-sample k∞ variance** (corr² for σ only).
+  - The poorly compressed resonance region now matters less, because the flux there is depressed.
+  - The perturbations that do matter (thermal U-235, H-1) are smooth and easy to compress.
+- **The AE remains clearly worse.**
+
+---
+
+## 9. Big-data view: cost of the dense data
 
 | Wall clock | ENDF MF=3 | POINT2025 |
 |---|---|---|
@@ -372,12 +460,12 @@ Share of the k∞ variance, by reaction and energy region (thermal < 0.625 eV < 
 
 ---
 
-## 9. Suggested slide outline
+## 10. Suggested slide outline
 
 | # | Slide title | One-line message | Visual |
 |---|---|---|---|
 | 1 | Sparse vs dense cross sections | MF=3 has no resonances; POINT2025 has 39× more points and a physical k∞ (1.005 vs 0.664) | `endf_vs_point2025_curves.png` + table §2 |
-| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §8 |
+| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §9 |
 | 3 | PCA vs AE on dense data | PCA more accurate and ~1000× cheaper; AE's zero-mask advantage is gone | `endf_vs_point2025_compressors.png` |
 | 4 | The hidden bias: Jensen's inequality | log-space models under-count U-238 capture 6.94 → 0.9–1.9 b → k∞ +50–75 % | table §4 (U-238 row) |
 | 5 | Anchored latent MC | anchoring removes the bias; spread depends on the prior | `endf_vs_point2025_kinf.png` |
@@ -386,21 +474,24 @@ Share of the k∞ variance, by reaction and energy region (thermal < 0.625 eV < 
 | 8 | Latent space as a UQ space | linear latent gives 19 % of the true spread; window-mean PCA ~1.25× | table §6.3 |
 | 9 | A physical prior: ENDF covariances | k∞ uncertainty ≈ 750 pcm; U-238 capture, U-235 ν̄, U-235 fission dominate | `mf33_prior_relstd.png` + `mf33_kinf_contributions.png` |
 | 10 | Does the latent space carry the physical uncertainty? | PCA yes (corr 0.92–0.94, slope ≈ 1), AE no (corr 0.3–0.4) | `mf33_paired.png` |
-| 11 | Takeaways and next steps | see §10 | — |
+| 11 | A figure of merit that sees shapes | self-shielding: the "perfect" integral-preserving compressor is off by 9–33 % | `shielded_flux.png` + `shielded_compressors.png` |
+| 12 | Uncertainty, done right | 490 pcm, U-235 ν̄ 80 %; infinite dilution overstated it 1.5× and ranked U-238 capture first | `shielded_contributions.png` |
+| 13 | Takeaways and next steps | see §11 | — |
 
 ---
 
-## 10. Takeaways and next steps
+## 11. Takeaways and next steps
 
 1. Use POINT2025, with bin-averaged resampling, for every physics statement.
 2. Use PCA, not the current AE, on dense data.
 3. Use anchored latent MC for UQ.
 4. Store band integrals exactly. `WindowMeanPCACompressor` fixes the one-group bias at the cost of one coordinate.
 5. Use the ENDF covariances (`--prior mf33`) for any statement about the size of the uncertainty. The synthetic prior is only a test signal.
+6. Judge compressors with a shape-sensitive FOM (`--fom shielded`). Integral-only metrics hide smeared resonances, and they over-weight U-238 capture in the uncertainty.
 
 Next steps:
 - Generalise to **several energy bands with exact means** (multigroup-preserving), and wire this in as a pipeline compressor option.
-- Use a **figure of merit that depends on resonance shapes**, e.g. self-shielded cross sections. The current one-group proxy only sees integrals, and it over-weights U-238 resonance capture.
+- **Compress resonance shapes, not only integrals.** Under the shielded FOM, no current compressor is within 5 % for the right reason.
 - For energy-resolved sensitivities, find a representation that keeps resonance shapes, e.g. per-nuclide bases or resonance-parameter (MF=2/MF=32) space.
 
 ## Reproduce
@@ -412,5 +503,6 @@ bash scripts/run_thin_e2e.sh --compressor ae --latent-anchor                  # 
 bash scripts/run_thin_e2e.sh --source point --compressor ae --latent-anchor   # POINT2025 → data/processed/point2025-293.6K/
 docker compose exec dev python -m heisenbig.pipeline --source point --compressor ae --uq-only --prior mf33
 docker compose exec dev python -m heisenbig.pipeline --source point --compressor ae --uq-only --prior mf33 --prior-no-nubar
-# then run notebooks/02_endf_vs_point2025.ipynb, 03_rrr_linear.ipynb and 04_mf33_prior.ipynb
+# the same three stage-3 runs again with --fom shielded (synthetic, mf33, mf33 --prior-no-nubar)
+# then run notebooks/02_endf_vs_point2025.ipynb, 03_rrr_linear.ipynb, 04_mf33_prior.ipynb and 05_shielded_fom.ipynb
 ```

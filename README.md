@@ -111,6 +111,12 @@ docker compose exec dev python -m heisenbig.pipeline --source point --compressor
 
 On POINT2025, the k∞ uncertainty is ≈ 750 pcm (first order 0.752 %, MC 0.756 %). It is driven by U-238 capture (52 % of the variance), U-235 ν̄ (34 %) and U-235 fission (13 %). Every method shares the same draws, so each latent space is compared sample by sample: PCA k=64 follows the full-space Δk (corr 0.94, slope 1.00), while the AE does not (corr 0.38). Details: [docs/experiments_report.md](docs/experiments_report.md) §7, `notebooks/04_mf33_prior.ipynb`.
 
+**Shape-sensitive figure of merit (`--fom shielded`).** The infinite-dilution k∞ only sees curve integrals. `--fom shielded` self-shields the flux with the narrow-resonance approximation (φ ∝ Σ_ref/Σ_t inside resonances), so k∞ depends on resonance shapes. This moves U-238 ⟨σc⟩ from 6.94 to 1.31 b and k∞ from 1.005 to 1.651.
+- **Uncertainty:** with `--prior mf33` it is 490 pcm, dominated by U-235 ν̄ (80 %).
+- **Compressors:** an integral-preserving one that looked exact under infinite dilution is off by 9–33 %.
+
+Details: [docs/experiments_report.md](docs/experiments_report.md) §8, `notebooks/05_shielded_fom.ipynb`.
+
 **Limitations of this version**
 - **With `--source endf`, absolute k∞ is not physical.** ENDF MF=3 holds only a background in the resolved resonance region. U-235 fission and capture are exactly zero below 2.24 keV, so thermal fission is missing entirely. Use `--source point` for the resonances.
 - **ν̄** is read from ENDF MF=1/MT=452 for U-235 and U-238. The constants 2.43 and 2.8 are only used if that read fails; they are not used in the current runs.

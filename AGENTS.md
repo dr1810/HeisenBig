@@ -35,7 +35,8 @@ scripts/               ← download_endf.sh, download_point2025.sh, download_ace
 notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (stage 4 analysis),
                          02_endf_vs_point2025 (MF=3 vs POINT2025 comparison),
                          03_rrr_linear (resonance-window transform experiment),
-                         04_mf33_prior (ENDF covariances as the MC prior)
+                         04_mf33_prior (ENDF covariances as the MC prior),
+                         05_shielded_fom (NR self-shielded k∞, a shape-sensitive FOM)
 src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in container)
   spark.py             ← get_spark(hdfs=...) SparkSession factory
   etl.py               ← stage 1: ENDF files → long Parquet (Spark, one task per file)
@@ -240,9 +241,11 @@ Open:
   (⟨σc⟩ 6.94 b → 1.94 / 0.87 b). Cause: log-space models return ~10^mean(log σ), a geometric
   mean. Candidates: per-nuclide / per-region bases, a linear or variance-stabilised transform in
   the RRR, flux-weighted AE loss. Details: docs/endf_vs_point2025.md.
-- Figure of merit: the one-group infinite-dilution k∞ only sees curve integrals, so it cannot tell a
-  compressor that keeps resonance shapes from one that smears them, and it over-weights U-238
-  resonance capture (no self-shielding). Next: a shape-sensitive FOM (e.g. self-shielded σ).
+- Resonance shapes: under the shielded FOM no compressor is right for the right reason. Window-mean
+  PCA is −9 to −33 % in k∞. Log-PCA is ~±5 %, but only by cancellation (U-238 σc −32 to −37 %).
+  Candidates: per-nuclide or per-resonance bases, compressing the shielded flux-weighted
+  quantity, a shape-aware loss for the AE.
+- The shielded k∞ (1.65) has a fixed spectrum shape and a homogenised cell, so it is still a proxy.
 - Multiple temperatures: only 293.6 K is wired into a run; `--temperature` picks one per run.
 
 Decisions (thin end-to-end pipeline, branch `feat/thin-e2e`, 2026-11-25):
@@ -379,4 +382,22 @@ Decisions (physical MC prior, branch `feat/mf33-prior`, 2026-12-12):
   - Variance split: U-238 σc 52 % (mostly resonance region), U-235 ν̄ 34 %, U-235 σf 13 %.
   - PCA k=64 latent: corr 0.92–0.94, slope ≈ 1, std +6 %.
   - AE k=8 latent: corr 0.30–0.38, std 2.5–3×, so its encoder is unstable under small perturbations.
+
+Decisions (shape-sensitive FOM, branch `feat/mf33-prior`, 2026-12-12):
+- **`--fom shielded`** (`uq.shielding_factor`): NR self-shielding in the homogenised mixture,
+  φ = φ_ref·Σ_ref/Σ_t for 0.625 eV–1 MeV.
+  - Σ_t uses the MT1 totals of the 4 nuclides. Σ_ref keeps the H/O totals and puts constant σ_p
+    for U-235/U-238 (median elastic σ over 1 eV–10 keV: 11.7 / 10.5 b).
+  - A constant Σ_p over all energies was tried first and rejected: it inflated the fast flux
+    (H σ_t falls) and halved ⟨σf,U235⟩.
+  - Perturbed σf/σc shift Σ_t, so the weights are per sample.
+  - Plain latent methods use the reconstructed MT1 totals; anchored and full use the originals.
+- **Sensitivities** for the sandwich rule: `uq.fom_sensitivities` (central differences through the
+  FOM, chunks of 64 groups). For the dilute FOM they match the analytic ones (test).
+- **Output names** get a `_shielded` suffix, so the default (`dilute`) results are kept.
+- **Result (POINT2025)**:
+  - k∞ 1.005 → 1.651, U-238 ⟨σc⟩ 6.94 → 1.31 b.
+  - mf33 uncertainty 0.490 % (MC 0.492 %); σ-only 0.217 %.
+  - Variance split: U-235 ν̄ 80 %, U-235 σf 9 %, U-238 σc 5.5 %, H-1 σc 4.7 %.
+  - Paired PCA latent: corr 0.998 / 0.992 (σ+ν̄ / σ only). AE: 0.905 / 0.652.
 
