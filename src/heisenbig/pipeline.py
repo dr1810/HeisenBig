@@ -6,6 +6,7 @@
     python -m heisenbig.pipeline --compressor ae   # + masked autoencoder (Ray sweep over k)
     python -m heisenbig.pipeline --source point    # POINT2025 293.6 K (resonances) → data/processed/point2025-293.6K/
     python -m heisenbig.pipeline --source point --temperature 600K
+    python -m heisenbig.pipeline --source point --uq-only --prior mf33   # ENDF covariances as the MC prior
 
 Sources: ``endf`` = evaluated ENDF/B-VIII.1 MF=3 (0 K, no resonances in the RRR),
 grid N=2000, point sampling. ``point`` = NNDC POINT2025 (scripts/download_point2025.sh),
@@ -22,6 +23,7 @@ Outputs (under --out):
     models/ae.pt           (--compressor ae) autoencoder at the chosen k
     uq/samples/            Parquet MC samples, partitioned by method        (stage 3)
     uq_summary.json        nominal k_inf, MC mean/std, timings
+    uq/samples_mf33/, uq_summary_mf33.json   (--prior mf33) same, with the ENDF covariance prior
     run_summary.json       per-stage stats and wall-clock seconds
 """
 from __future__ import annotations
@@ -94,16 +96,24 @@ def run(raw_dir: str, out: str, nuclides=None, n_grid: int = 2000, n_samples: in
     # Stage 3 -------------------------------------------------------------
     t = time.perf_counter()
     cfg = uq_cfg or uq.UQConfig(n_samples=n_samples)
-    s3 = uq.run_uq(spark, meta, X, g.energies, compressors, raw_dir, uri["uq/samples"],
-                   out_dir / "uq_summary.json", cfg)
-    summary["stages"]["3_uq"] = {
+    tag = _prior_tag(cfg)
+    s3 = uq.run_uq(spark, meta, X, g.energies, compressors, raw_dir, uri["uq/samples"] + tag,
+                   out_dir / f"uq_summary{tag}.json", cfg)
+    summary["stages"]["3_uq" + tag] = {
         "k_inf_original": s3["k_inf_nominal_original"],
         "k_inf_reconstructed": s3["k_inf_nominal_reconstructed"],
-        "mc": s3["mc"], "latent_anchor": cfg.latent_anchor, "seconds": round(time.perf_counter() - t, 1)}
+        "mc": s3["mc"], "latent_anchor": cfg.latent_anchor, "prior": cfg.prior, "seconds": round(time.perf_counter() - t, 1)}
 
     summary["total_seconds"] = round(time.perf_counter() - t_all, 1)
     (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=1))
     return summary
+
+
+def _prior_tag(cfg: uq.UQConfig) -> str:
+    """Output-name suffix, so physical-prior runs sit next to the synthetic ones."""
+    if cfg.prior == "synthetic":
+        return ""
+    return f"_{cfg.prior}" + ("" if cfg.prior_nubar else "_xs")
 
 
 def _rerun_uq(spark, raw_dir, out_dir: Path, uri: dict, n_samples: int, uq_cfg) -> dict:
@@ -115,12 +125,13 @@ def _rerun_uq(spark, raw_dir, out_dir: Path, uri: dict, n_samples: int, uq_cfg) 
         compressors["ae"] = autoencoder.AECompressor.load(out_dir / "models" / "ae.pt")
     t = time.perf_counter()
     cfg = uq_cfg or uq.UQConfig(n_samples=n_samples)
-    s3 = uq.run_uq(spark, meta, X, g.energies, compressors, raw_dir, uri["uq/samples"],
-                   out_dir / "uq_summary.json", cfg)
-    summary["stages"]["3_uq"] = {
+    tag = _prior_tag(cfg)
+    s3 = uq.run_uq(spark, meta, X, g.energies, compressors, raw_dir, uri["uq/samples"] + tag,
+                   out_dir / f"uq_summary{tag}.json", cfg)
+    summary["stages"]["3_uq" + tag] = {
         "k_inf_original": s3["k_inf_nominal_original"],
         "k_inf_reconstructed": s3["k_inf_nominal_reconstructed"],
-        "mc": s3["mc"], "latent_anchor": cfg.latent_anchor, "uq_only_rerun": True,
+        "mc": s3["mc"], "latent_anchor": cfg.latent_anchor, "prior": cfg.prior, "uq_only_rerun": True,
         "seconds": round(time.perf_counter() - t, 1)}
     (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=1))
     return summary
@@ -183,6 +194,13 @@ def main(argv=None):
                     help="also run latent MC centred on the original curves (latent_*_anchored); recommended for --source point")
     ap.add_argument("--uq-only", action="store_true",
                     help="rerun stage 3 only, from the stage 1/2 outputs already in --out")
+    ap.add_argument("--prior", choices=["synthetic", "mf33"], default="synthetic",
+                    help="stage-3 perturbation prior: synthetic kernel, or ENDF MF=33/MF=31 covariances "
+                         "(outputs uq_summary_mf33.json, uq/samples_mf33)")
+    ap.add_argument("--cov-dir", default="data/raw/endf-b8.1/neutrons",
+                    help="ENDF-6 files with the covariances (--prior mf33)")
+    ap.add_argument("--prior-no-nubar", action="store_true",
+                    help="--prior mf33: perturb cross sections only, not ν̄ (outputs *_mf33_xs)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         datefmt="%H:%M:%S")
@@ -198,7 +216,8 @@ def main(argv=None):
     ae_cfg = autoencoder.AEConfig(epochs=a.ae_epochs or (40 if a.quick else 150))
     # point (N=20000): the AE has ~41 M parameters, ~14 s/epoch on 2 threads, so sweep fewer k
     ae_ks = a.ae_ks or ([4, 8] if a.quick else [8, 32] if point else [8, 16, 32, 64])
-    uq_cfg = uq.UQConfig(n_samples=n_samples, latent_anchor=a.latent_anchor)
+    uq_cfg = uq.UQConfig(n_samples=n_samples, latent_anchor=a.latent_anchor, prior=a.prior, cov_dir=a.cov_dir,
+                         prior_nubar=not a.prior_no_nubar)
     summary = run(raw_dir, out, nuclides, n_grid, n_samples, a.k, a.hdfs, uq_cfg=uq_cfg,
                   compressor=a.compressor, ae_cfg=ae_cfg, ae_ks=ae_ks,
                   grid_mode="average" if point else "point", uq_only=a.uq_only)

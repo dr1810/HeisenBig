@@ -103,6 +103,14 @@ NNDC's POINT2025 is the same ENDF/B-VIII.1 evaluation with the resonances recons
 - **`--latent-anchor`** centres latent MC on the original curves, so the latent space only supplies the perturbation directions. Its mean matches the original nominal within 0.0003 on both datasets.
 - k∞ is an infinite-dilution proxy: it has no resonance self-shielding and uses an analytic flux.
 
+**Physical prior (`--prior mf33`).** Stage 3 can sample the evaluated ENDF covariances (MF=33 cross sections, MF=31 ν̄) instead of the synthetic kernel:
+
+```bash
+docker compose exec dev python -m heisenbig.pipeline --source point --compressor ae --uq-only --prior mf33
+```
+
+On POINT2025, the k∞ uncertainty is ≈ 750 pcm (first order 0.752 %, MC 0.756 %). It is driven by U-238 capture (52 % of the variance), U-235 ν̄ (34 %) and U-235 fission (13 %). Every method shares the same draws, so each latent space is compared sample by sample: PCA k=64 follows the full-space Δk (corr 0.94, slope 1.00), while the AE does not (corr 0.38). Details: [docs/experiments_report.md](docs/experiments_report.md) §7, `notebooks/04_mf33_prior.ipynb`.
+
 **Limitations of this version**
 - **With `--source endf`, absolute k∞ is not physical.** ENDF MF=3 holds only a background in the resolved resonance region. U-235 fission and capture are exactly zero below 2.24 keV, so thermal fission is missing entirely. Use `--source point` for the resonances.
 - **ν̄** is read from ENDF MF=1/MT=452 for U-235 and U-238. The constants 2.43 and 2.8 are only used if that read fails; they are not used in the current runs.
