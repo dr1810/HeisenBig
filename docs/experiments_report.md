@@ -9,11 +9,12 @@ This file collects the experiments run after the thin end-to-end pipeline, in a 
 - replacing the synthetic MC prior with the evaluated ENDF covariances (MF=33/MF=31);
 - a figure of merit that sees resonance shapes (narrow-resonance self-shielding);
 - the project claim tested on the whole library: does the latent space carry the evaluated uncertainty of every curve?
-- error bars from repeated seeds and splits.
+- error bars from repeated seeds and splits;
+- stage 4: what "+0.5 % at energy E" does to k∞, in full space and through the latent space.
 
-Each section has a **key message**, the numbers, and the figure to use. §12 gives a suggested slide outline.
+Each section has a **key message**, the numbers, and the figure to use. §13 gives a suggested slide outline.
 
-All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb`, `notebooks/05_shielded_fom.ipynb`, `notebooks/06_library_uq.ipynb` and `notebooks/07_error_bars.ipynb`.
+All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb`, `notebooks/05_shielded_fom.ipynb`, `notebooks/06_library_uq.ipynb`, `notebooks/07_error_bars.ipynb` and `notebooks/08_energy_sensitivity.ipynb`.
 
 ---
 
@@ -50,6 +51,12 @@ All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`
    - The AE (k=8) reproduces 29 %.
    - The whole job is 558 Spark tasks and takes 7 minutes (90 s with PCA only).
    - Over 5 seeds/splits the pass rate is 92.1 ± 0.3 % for PCA and 29.5 ± 0.6 % for the AE (3 seeds). The conclusions do not depend on the seed or split.
+9. **Stage 4: the latent space keeps integral sensitivities exactly, but its energy resolution is only ~3–6 groups.**
+   - "+0.5 % in one energy bin" is computed for 300 bins × 8 inputs.
+   - Through PCA, the whole-row sensitivity is within 0.3 % of full space.
+   - But a localised perturbation is smeared. The profile error is ≤ 10 % only at ≤ 6 groups, and 30–70 % at 15–300 groups.
+   - Self-shielding also flips the physics: +0.5 % U-238 capture at the 6.67 eV resonance costs 72 pcm at infinite dilution but only 4 pcm when shielded.
+10. **Deep compression is a negative result on this data.** The linear PCA beats the autoencoder on every test: reconstruction, nominal k∞, library UQ (92 % vs 29 %) and sensitivity profiles. A linear latent space is sufficient here.
 
 ---
 
@@ -581,7 +588,89 @@ Every result above came from one MC seed and one train/held-out split. `notebook
 
 ---
 
-## 11. Big-data view: cost of the dense data
+## 11. Experiment J — stage 4: what does "+0.5 % at energy E" do to k∞?
+
+**Question** (the project's stage 4): how does a localised change in a cross section propagate to a safety-relevant quantity, and does it survive the latent space?
+
+**Setup** (`heisenbig/sensitivity.py`, `python -m heisenbig.sensitivity --run … --fom shielded|dilute`):
+- **Inputs:** the 6 reactor rows and ν̄ of U-235/U-238.
+- **Perturbation:** +0.5 % in one of 300 log-uniform energy bins (~0.04 decades each). The response is S(bin) = Δln k∞ / 0.005.
+- **Methods:**
+  - `full` perturbs the curve.
+  - `pca` / `ae` encode and decode the perturbed curve (anchored). ν̄ is not compressed.
+- **Spark:** 96 tasks, one per (input, chunk of 25 bins), taking 12–18 s per FOM.
+- **Linearity check:** for every input, the sum over bins equals the response to a uniform +0.5 % on the whole row, within 0.4 %.
+
+![profiles](figures/sens_profiles.png)
+
+### 11.1 Concrete answers (Δk∞ in pcm for +0.5 % in one bin)
+
+| Perturbation | FOM | full space | through PCA k=64 | through AE k=8 |
+|---|---|---|---|---|
+| U-235 (n,f) at the thermal peak (0.0253 eV) | dilute | +10.3 | +6.7 | +2.1 |
+| | shielded | +9.3 | +6.1 | +1.9 |
+| U-235 ν̄ at the thermal peak | shielded | +28.9 | — | — |
+| U-238 (n,γ) at the 6.67 eV resonance | dilute | **−71.9** | −42.0 | −6.5 |
+| | shielded | **−3.8** | −3.3 | −0.7 |
+| U-238 (n,γ) at the 20.9 eV resonance | dilute | −51.1 | −34.6 | −6.1 |
+| | shielded | −3.0 | −2.8 | −0.7 |
+| H-1 (n,γ) at thermal | shielded | −1.5 | −1.0 | −0.3 |
+
+![u238](figures/sens_u238_dilute_vs_shielded.png)
+
+**Physics:** self-shielding makes resonance peaks nearly irrelevant. Inside a strong resonance, extra capture also depresses the flux, and the two effects almost cancel. Raising U-238 capture by 0.5 % at 6.67 eV costs 72 pcm at infinite dilution but only 4 pcm when shielded. The total U-238 capture sensitivity drops from −0.48 to −0.12, and its weight moves from the resonance peaks to their wings and to the thermal range.
+
+### 11.2 Whole-row (integral) sensitivities
+
+| Input | S dilute (full / PCA / AE) | S shielded (full / PCA / AE) |
+|---|---|---|
+| U-235 (n,f) | 0.572 / 0.571 / 0.605 | 0.313 / 0.313 / 0.331 |
+| U-235 (n,γ) | −0.075 / −0.075 / −0.080 | −0.122 / −0.122 / −0.128 |
+| U-238 (n,γ) | −0.481 / −0.481 / −0.379 | −0.125 / −0.125 / −0.098 |
+| H-1 (n,γ) | −0.031 / −0.031 / −0.031 | −0.051 / −0.051 / −0.051 |
+| U-235 ν̄ | 0.976 | 0.976 |
+
+PCA keeps every integral sensitivity within 0.3 %. The AE is off by up to 21 %, for U-238 capture.
+
+### 11.3 The energy resolution of the latent space
+
+Because S is linear, summing fine bins gives the response to a perturbation over a coarser group. The table shows the relative L1 error of the PCA profile:
+
+| groups → | 1 | 3 | 6 | 15 | 30 | 100 | 300 |
+|---|---|---|---|---|---|---|---|
+| U-235 (n,f), shielded | 0.002 | 0.072 | 0.094 | 0.461 | 0.521 | 0.670 | 0.726 |
+| U-238 (n,γ), shielded | 0.001 | 0.046 | 0.073 | 0.319 | 0.346 | 0.472 | 0.567 |
+| U-238 (n,γ), dilute | 0.001 | 0.029 | 0.153 | 0.420 | 0.647 | 1.365 | 2.187 |
+| H-1 (n,γ), shielded | 0.002 | 0.077 | 0.102 | 0.481 | 0.530 | 0.677 | 0.729 |
+
+![resolution](figures/sens_resolution.png)
+
+**Key message:**
+- **Integrals are exact.** The PCA latent space reproduces whole-row sensitivities within 0.3 %. Its 3-group profile is within 3–8 %.
+- **Energy resolution is limited.** At 15 or more groups the profile error is 30–70 %. A localised bump is smeared over about a decade, so the latent space cannot answer "+0.5 % at E" on its own.
+  - This is structural. Through the latent space, a perturbation of one curve can only move along ≤ k = 64 basis directions, shared by 1,758 curves. So it cannot represent 300 independent localised bumps.
+  - Even the smooth thermal peak of U-235 fission comes out 35 % too low.
+- **This complements Experiment H.** There the QoIs were 3-group integrals, which is exactly the resolution the latent space has.
+- **Practical recipe:** compute energy-resolved sensitivities in full space, which is cheap (12–18 s on Spark). Use the latent space for sampling-based propagation to integral quantities.
+
+### 11.4 Where the k∞ uncertainty comes from, by energy
+
+The MF=33/MF=31 prior is combined with the shielded sensitivity profile: the variance contribution of each group is S_d (CS)_d.
+
+![density](figures/sens_uncertainty_density.png)
+
+| share of k∞ variance [%] | thermal | resonance | fast | total |
+|---|---|---|---|---|
+| U-235 ν̄ | 77.4 | 2.5 | 0.0 | 80.0 |
+| U-235 (n,f) | 9.0 | 0.2 | 0.0 | 9.2 |
+| U-238 (n,γ) | 3.5 | 2.0 | 0.0 | 5.4 |
+| H-1 (n,γ) | 4.5 | 0.2 | 0.0 | 4.7 |
+
+With self-shielding, **94 % of the 490 pcm comes from the thermal range**: thermal ν̄ and fission of U-235, and thermal capture in U-238 and H-1. The resonance region, where the data are hardest to compress, contributes ~5 %.
+
+---
+
+## 12. Big-data view: cost of the dense data
 
 | Wall clock | ENDF MF=3 | POINT2025 |
 |---|---|---|
@@ -604,12 +693,12 @@ Every result above came from one MC seed and one train/held-out split. `notebook
 
 ---
 
-## 12. Suggested slide outline
+## 13. Suggested slide outline
 
 | # | Slide title | One-line message | Visual |
 |---|---|---|---|
 | 1 | Sparse vs dense cross sections | MF=3 has no resonances; POINT2025 has 39× more points and a physical k∞ (1.005 vs 0.664) | `endf_vs_point2025_curves.png` + table §2 |
-| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §11 |
+| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §12 |
 | 3 | PCA vs AE on dense data | PCA more accurate and ~1000× cheaper; AE's zero-mask advantage is gone | `endf_vs_point2025_compressors.png` |
 | 4 | The hidden bias: Jensen's inequality | log-space models under-count U-238 capture 6.94 → 0.9–1.9 b → k∞ +50–75 % | table §4 (U-238 row) |
 | 5 | Anchored latent MC | anchoring removes the bias; spread depends on the prior | `endf_vs_point2025_kinf.png` |
@@ -623,25 +712,29 @@ Every result above came from one MC seed and one train/held-out split. `notebook
 | 13 | The claim, library-wide | PCA k=64 (312× smaller) reproduces the evaluated uncertainty of 92 % of 1,682 QoIs, held-out curves included; AE 29 % | `library_pass.png` + table §9.2 |
 | 14 | Where it fails, and what it cost | resonance group and < 1 % QoIs; 558 Spark tasks in 7 min | `library_corr_ratio.png` + table §9.3 |
 | 15 | Are these numbers stable? | 5 seeds/splits: PCA 92.1 ± 0.3 %, AE 29.5 ± 0.6 %; bootstrap CIs on all k∞ results | tables §10 |
-| 16 | Takeaways and next steps | see §13 | — |
+| 16 | "+0.5 % at energy E" | U-238 capture at 6.67 eV: −72 pcm (dilute) vs −4 pcm (shielded); 94 % of the uncertainty is thermal | `sens_u238_dilute_vs_shielded.png` + `sens_uncertainty_density.png` |
+| 17 | Energy resolution of the latent space | integrals exact (< 0.3 %), but only ~3–6 groups of energy resolution | `sens_profiles.png` + `sens_resolution.png` |
+| 18 | Takeaways and next steps | see §14 | — |
 
 ---
 
-## 13. Takeaways and next steps
+## 14. Takeaways and next steps
 
 1. Use POINT2025, with bin-averaged resampling, for every physics statement.
-2. Use PCA, not the current AE, on dense data.
+2. Use PCA, not the AE, on dense data. Deep compression is a negative result here: the linear latent space wins on every test, so a linear representation is sufficient for this data.
 3. Use anchored latent MC for UQ.
 4. Store band integrals exactly. `WindowMeanPCACompressor` fixes the one-group bias at the cost of one coordinate.
 5. Use the ENDF covariances (`--prior mf33`) for any statement about the size of the uncertainty. The synthetic prior is only a test signal.
 6. Judge compressors with a shape-sensitive FOM (`--fom shielded`). Integral-only metrics hide smeared resonances, and they over-weight U-238 capture in the uncertainty.
 7. The supported claim: **a 64-dimensional PCA latent space per curve carries the evaluated uncertainty of 92 % of the library's QoIs.** The remaining 8 % sit in the resonance region and in barely uncertain QoIs.
+8. The latent space has the energy resolution of a few groups. Compute energy-resolved sensitivities in full space (seconds on Spark), and use the latent space for propagation to integral quantities.
 
 Next steps:
 - Generalise to **several energy bands with exact means** (multigroup-preserving), and wire this in as a pipeline compressor option.
 - **Compress resonance shapes, not only integrals.** Under the shielded FOM, no current compressor is within 5 % for the right reason. The same weakness causes most of the 8 % library failures.
 - **AE split repeats** (~12 min per k per split) would complete the error bars. Every other headline number now has one.
-- For energy-resolved sensitivities, find a representation that keeps resonance shapes, e.g. per-nuclide bases or resonance-parameter (MF=2/MF=32) space.
+- For energy-resolved sensitivities *through* a compact space, a representation with local support would be needed, e.g. per-nuclide or wavelet bases, or resonance-parameter (MF=2/MF=32) space.
+- If time allows: a different deep-compression experiment (the current MLP AE is a negative result).
 
 ## Reproduce
 
@@ -655,5 +748,6 @@ docker compose exec dev python -m heisenbig.pipeline --source point --compressor
 # the same three stage-3 runs again with --fom shielded (synthetic, mf33, mf33 --prior-no-nubar)
 docker compose exec dev python -m heisenbig.library_uq --run data/processed/point2025-293.6K --n-samples 300 --compressors pca pca_split ae
 # repeats: see the commands at the top of notebooks/07_error_bars.ipynb
-# then run notebooks 02_endf_vs_point2025, 03_rrr_linear, 04_mf33_prior, 05_shielded_fom, 06_library_uq and 07_error_bars
+docker compose exec dev python -m heisenbig.sensitivity --run data/processed/point2025-293.6K --fom shielded   # and --fom dilute
+# then run notebooks 02_endf_vs_point2025 … 08_energy_sensitivity
 ```

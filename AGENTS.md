@@ -38,7 +38,8 @@ notebooks/             ← 00_endf_docs_smoke_test (env check), 01_thin_e2e (sta
                          04_mf33_prior (ENDF covariances as the MC prior),
                          05_shielded_fom (NR self-shielded k∞, a shape-sensitive FOM),
                          06_library_uq (the project claim tested on the whole library),
-                         07_error_bars (repeats over seeds/splits, bootstrap CIs)
+                         07_error_bars (repeats over seeds/splits, bootstrap CIs),
+                         08_energy_sensitivity (stage 4: sensitivity profiles, latent energy resolution)
 src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in container)
   spark.py             ← get_spark(hdfs=...) SparkSession factory
   etl.py               ← stage 1: ENDF files → long Parquet (Spark, one task per file)
@@ -48,6 +49,7 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   uq.py                ← stage 3: k_inf figure of merit, reference flux, Spark MC (latent vs full)
   covariance.py        ← stage 3 option: ENDF MF=33/MF=31 covariance prior (--prior mf33), sandwich rule
   library_uq.py        ← stage 3c: library-wide UQ (every curve's 3-group QoIs, full vs latent, Spark)
+  sensitivity.py       ← stage 4: energy-resolved "+0.5 % at E" sensitivities of k∞ (full vs latent, Spark)
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline),
                          test_covariance.py (MF=33 prior)
@@ -433,4 +435,23 @@ Decisions (library-wide UQ, branch `feat/library-uq`, 2026-12-12):
   - Held-out L2 varies ±0.06 between splits, so compare compressors on the same split.
   - Reactor MC conclusions hold within bootstrap 95 % CIs.
   - A PCA-only library run takes 90 s.
+
+Decisions (stage 4 and deep compression, branch `feat/energy-sensitivity`, 2026-12-12):
+- **Deep compression is reported as a negative result.** Linear PCA beats the MLP AE on every
+  test (reconstruction, k∞ bias, library UQ 92 % vs 29 %, sensitivity profiles), so a linear
+  latent space is sufficient for this data. Another deep-compression experiment is optional,
+  if time allows.
+- **`sensitivity.py`**: +0.5 % in one of 300 log-uniform bins for each reactor row and for ν̄
+  gives S = Δln k/0.005.
+  - Methods: full vs encode → decode (anchored).
+  - Spark: one task per (input, 25-bin chunk), 96 tasks, 12–18 s per FOM.
+  - `uq.fom_context` was factored out of `run_uq` so stage 4 builds the same FOM.
+- **Result (POINT2025)**:
+  - PCA keeps whole-row sensitivities within 0.3 % (AE: up to 21 %).
+  - Profile error ≤ 10 % only at ≤ 6 groups, and 30–70 % at 15–300 groups. A perturbation through
+    the latent space spans ≤ k shared directions, so localised bumps smear.
+  - U-238 σc at 6.67 eV, +0.5 %: −72 pcm dilute vs −4 pcm shielded.
+  - 94 % of the shielded k∞ variance comes from the thermal range.
+  - Recipe: energy-resolved sensitivities in full space; the latent space for propagation to
+    integral QoIs.
 

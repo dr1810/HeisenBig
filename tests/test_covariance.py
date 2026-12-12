@@ -237,3 +237,39 @@ def test_grossly_invalid_covariance_is_left_unperturbed():
     assert [x["param"] for x in prior.info["invalid"]] == ["O16/MT2"]
     e, s = prior.rel_std(("O16", 2))
     assert not s.any() and prior.rel_std(("O16", 102))[1].max() > 0
+
+
+# ---------------------------------------------------------------------------
+# energy-resolved sensitivity (heisenbig.sensitivity)
+# ---------------------------------------------------------------------------
+def _sens_ctx():
+    e = grid.Grid(n=400).energies
+    xs = np.vstack([np.full(400, 50.0) / np.sqrt(e / 0.0253) + 1.0, np.full(400, 2.0)])
+    return e, {"rows": [("U235", 18), ("U238", 102)], "nu": {"U235": np.full(400, 2.43)},
+               "densities": {"U235": 1e-3, "U238": 2e-2}, "w": uq.collapse_weights(e, uq.reference_flux(e)),
+               "xs_orig": xs}
+
+
+def test_energy_bins_cover_the_grid_once():
+    from heisenbig import sensitivity as sn
+
+    e = grid.Grid(n=400).energies
+    bins = sn.energy_bins(e, 37)
+    covered = np.concatenate([np.arange(i0, i1) for i0, i1, *_ in bins])
+    np.testing.assert_array_equal(covered, np.arange(400))
+
+
+def test_bin_sensitivities_add_up_and_lossless_latent_matches():
+    from heisenbig import sensitivity as sn
+
+    e, ctx = _sens_ctx()
+    bins = sn.energy_bins(e, 40)
+    recs = pd.DataFrame(sn.response(ctx, {"id": _IdentityCompressor()}, 0, bins, 0.005)
+                        + sn.response(ctx, {}, ("nu", "U235"), bins, 0.005))
+    full, lat = (recs[(recs.param == "U235/MT18") & (recs.method == m)].s.to_numpy() for m in ("full", "id"))
+    np.testing.assert_allclose(lat, full, rtol=1e-6, atol=1e-9)
+    # one-group k_inf: ln k = ln(νΣf) − ln(Σf + Σc) → whole-row sensitivities are analytic
+    w = ctx["w"]; sf = ctx["xs_orig"][0] @ w; sc = ctx["xs_orig"][1] @ w
+    a, b = 1e-3 * sf, 2e-2 * sc
+    assert full.sum() == pytest.approx(1 - a / (a + b), rel=2e-3)
+    assert recs[recs.param == "U235/nu"].s.sum() == pytest.approx(1.0, rel=3e-3)
