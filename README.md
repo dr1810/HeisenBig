@@ -133,6 +133,8 @@ Details: [docs/experiments_report.md](docs/experiments_report.md) §9, `notebook
 - **Volume:** 2,790 files and 4.9 GB of text become 152 M rows in 556 s. Stage 1 scales to 4.4× on 8 cores (`scripts/spark_scaling.sh`).
 - **Physics:** the fuel-temperature (Doppler) coefficient is −0.9 to −0.7 pcm/K, ∝ 1/√T. It is invisible at infinite dilution, and the PCA latent space gets it 14–42 % too small. Details: §12 of the report, `notebooks/09_scale_up.ipynb`. What broke along the way, and how the pipeline is distributed: [docs/bigdata_architecture.md](docs/bigdata_architecture.md).
 
+**Reactivity coefficients under nuclear-data uncertainty (`python -m heisenbig.coefficients --fom balance`).** A slowing-down balance FOM (`--fom balance`) gets the textbook signs: Doppler −2.70 pcm/K and void −62 pcm/%void. With the ENDF covariances, these coefficients move by only 0.8 % and 2.1 % (1σ), while k∞ moves by 507 pcm. The states share their data errors, which cancel. The choice of figure of merit matters far more: fixed-spectrum FOMs flip the void sign. Details: §13 of the report, `notebooks/10_reactivity_coefficients.ipynb`.
+
 Deep compression (the MLP autoencoder) is a negative result on this data: linear PCA wins on every test. Details: [docs/experiments_report.md](docs/experiments_report.md) §11, `notebooks/08_energy_sensitivity.ipynb`.
 
 **Limitations of this version**

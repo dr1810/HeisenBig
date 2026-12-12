@@ -11,11 +11,12 @@ This file collects the experiments run after the thin end-to-end pipeline, in a 
 - the project claim tested on the whole library: does the latent space carry the evaluated uncertainty of every curve?
 - error bars from repeated seeds and splits;
 - stage 4: what "+0.5 % at energy E" does to k∞, in full space and through the latent space;
-- scale-up: five temperatures (152 M rows) in one Spark job, strong scaling, and the Doppler coefficient.
+- scale-up: five temperatures (152 M rows) in one Spark job, strong scaling, and the Doppler coefficient;
+- how nuclear-data uncertainty moves the reactivity coefficients (Doppler and void), with a slowing-down balance FOM.
 
-Each section has a **key message**, the numbers, and the figure to use. §14 gives a suggested slide outline.
+Each section has a **key message**, the numbers, and the figure to use. §15 gives a suggested slide outline.
 
-All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb`, `notebooks/05_shielded_fom.ipynb`, `notebooks/06_library_uq.ipynb`, `notebooks/07_error_bars.ipynb`, `notebooks/08_energy_sensitivity.ipynb` and `notebooks/09_scale_up.ipynb`.
+All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb`, `notebooks/05_shielded_fom.ipynb`, `notebooks/06_library_uq.ipynb`, `notebooks/07_error_bars.ipynb`, `notebooks/08_energy_sensitivity.ipynb`, `notebooks/09_scale_up.ipynb` and `notebooks/10_reactivity_coefficients.ipynb`.
 
 ---
 
@@ -61,7 +62,12 @@ All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`
     - Stage 1 takes 556 s and stage 2 takes 264 s on the 12 GB Docker VM.
     - Stage 1 scales to 4.4× on 8 cores.
     - The data give a negative fuel-temperature (Doppler) coefficient of −0.9 to −0.7 pcm/K that follows 1/√T. Infinite dilution sees no Doppler effect at all. The PCA latent space gets it 14–42 % too small, or with the wrong sign.
-11. **Deep compression is a negative result on this data.** The linear PCA beats the autoencoder on every test: reconstruction, nominal k∞, library UQ (92 % vs 29 %) and sensitivity profiles. A linear latent space is sufficient here.
+11. **Nuclear-data uncertainty barely moves the reactivity coefficients; the model form moves them a lot.**
+    - With a slowing-down balance FOM (k∞ 1.38), the coefficients are α_D = −2.70 ± 0.022 pcm/K and α_V = −62.2 ± 1.3 pcm/%void. That is 0.8 % and 2.1 %, against 0.5 % (507 pcm) for k∞ itself.
+    - The states share most of the data error, which cancels in the difference: k∞ of the three states correlate at 0.9994–0.9999.
+    - The choice of FOM changes α_D by 4× and flips the sign of α_V: fixed-spectrum FOMs give a positive void coefficient. Model-form uncertainty dominates data uncertainty by one to two orders of magnitude.
+    - The PCA latent space reproduces the coefficient uncertainties (corr 0.99, std ratio 1.00–1.01).
+12. **Deep compression is a negative result on this data.** The linear PCA beats the autoencoder on every test: reconstruction, nominal k∞, library UQ (92 % vs 29 %) and sensitivity profiles. A linear latent space is sufficient here.
 
 ---
 
@@ -742,7 +748,96 @@ k∞ is computed with the fuel (U-235, U-238) at temperature T and the moderator
 
 ---
 
-## 13. Big-data view: cost of the dense data
+## 13. Experiment L — how nuclear-data uncertainty moves the reactivity coefficients
+
+**Question:** the project asks how uncertainty propagates to *safety-relevant* quantities. In reactor safety these are the feedback coefficients, more than k itself. How much does the evaluated nuclear-data uncertainty move them?
+
+**Coefficients** (`heisenbig/coefficients.py`; the homogenised 4 % UO₂ + water cell, moderator cross sections at 293.6 K):
+- **Doppler (fuel-temperature) coefficient** α_D = Δρ/ΔT, with the fuel cross sections at 600 K → 900 K (from the multi-temperature run).
+- **Void coefficient** α_V = Δρ per % void, with the water density reduced by 10 % (H and the water's O scaled).
+
+**A figure of merit that can compute them.** The two fixed-spectrum FOMs cannot:
+- removing water then only removes H capture, so the void coefficient comes out **positive**;
+- Doppler broadening conserves integrals, so infinite dilution sees no Doppler effect at all.
+
+The new **`balance` FOM** (`uq.balance_kinf`) is a textbook infinite-medium slowing-down balance:
+- Fission neutrons (Watt spectrum) slow down. In each energy bin a fraction 1 − exp(−a) is absorbed, with a = Σ_a Σ_p/(ξΣ_p Σ_t) Δu (narrow-resonance escape, with the shielding of §8).
+- Survivors are absorbed in a thermal Maxwellian.
+- k∞ = Σ absorbed × νΣ_f/Σ_a per source neutron. The neutron balance is exact.
+- The spectrum now depends on the moderating power ξΣ_s, which is what the void coefficient needs.
+
+The nominal k∞ is 1.40 at 293.6 K (1.38 with the fuel at 600 K), a plausible value for cold 4 % UO₂.
+
+**Uncertainty:**
+- **Prior:** MF=33/MF=31 for U-235/U-238 fission and capture, H-1/O-16 capture, U-235/U-238 ν̄, and the moderator elastic scattering (H-1 MT2: 0.83 % relative; O-16 MT2 is rejected as invalid).
+- **Sampling:** 2,000 paired log-normal samples. Each draw is applied to all three states, so the coefficients are computed per sample.
+- **Distribution:** one Spark task per 50 samples.
+- **Check:** a first-order (sandwich) estimate from finite-difference sensitivities.
+
+### 13.1 Model form vs nuclear data
+
+| FOM | k∞ (fuel 600 K) | α_D [pcm/K] | α_V [pcm/%void] |
+|---|---|---|---|
+| dilute (fixed spectrum) | 1.005 | +0.06 | **+31** (wrong sign) |
+| shielded (fixed spectrum, NR) | 1.643 | −0.75 ± 0.006 | **+52 ± 0.7** (wrong sign) |
+| **balance (slowing-down, NR)** | **1.384** | **−2.70 ± 0.022** | **−62.2 ± 1.3** |
+
+(± is the 1σ from nuclear data, 2,000 samples.)
+
+![model vs data](figures/coef_model_vs_data.png)
+
+**Key message:** the nuclear-data error bars are invisible at this scale. Moving between physically reasonable FOMs changes α_D by 4× and flips α_V's sign. For the coefficients, **model-form uncertainty dominates data uncertainty by one to two orders of magnitude**.
+
+The balance-FOM values have the textbook signs. Doppler is −2.7 pcm/K, inside the usual −2 to −4 pcm/K for UO₂, and the void coefficient is negative, as in an under-moderated LWR lattice.
+
+### 13.2 Uncertainty of k∞ and of the coefficients (balance FOM)
+
+| Quantity | nominal | std, MC | std, first order | relative | PCA latent: std ratio / corr |
+|---|---|---|---|---|---|
+| k∞ | 1.384 | 507 pcm | 514 pcm | 0.51 % | 1.004 / 0.997 |
+| α_D | −2.70 pcm/K | 0.0218 | 0.0220 | **0.81 %** | 1.003 / 0.988 |
+| α_V | −62.2 pcm/%void | 1.32 | 1.35 | **2.1 %** | 1.007 / 0.989 |
+
+![contributions](figures/coef_contributions.png)
+
+| share of variance | k∞ | α_D | α_V |
+|---|---|---|---|
+| U-235 ν̄ | **70 %** | 25 % | — |
+| U-238 (n,γ) | 15 % | **54 %** | 22 % |
+| H-1 (n,γ) | 5 % | 1 % | **31 %** |
+| H-1 elastic | 5 % | 16 % | 18 % (+9 % with its correlation to H-1 capture) |
+| U-238 ν̄ | < 1 % | < 1 % | 6 % |
+
+- **Different coefficients have different "uncertainty owners".**
+  - k∞ is dominated by U-235 ν̄.
+  - α_D by U-238 capture: Doppler acts on its resonances.
+  - α_V by hydrogen, both capture and scattering, because voiding removes hydrogen.
+  - So reducing the k uncertainty (better ν̄) would barely help the coefficients.
+- **H-1 elastic scattering matters for the coefficients.** Leaving it out underestimates σ(α_V) by 14 % (1.14 → 1.32) and σ(α_D) by 8 % (0.0201 → 0.0218).
+- **The PCA latent space carries the coefficient uncertainties** (std ratio 1.00–1.01, corr ≈ 0.99), although Experiment K showed it does not carry the coefficients' *nominal* values. Perturbation directions survive compression; resonance shapes do not.
+
+### 13.3 Why the coefficients barely move
+
+![distributions](figures/coef_distributions.png)
+
+Across the 2,000 samples, k∞ of the reference, hot and voided states correlate at **0.9994–0.9999**. A coefficient is a difference between these states, so most of the 507 pcm cancels:
+
+| Step | reactivity change | its nuclear-data std |
+|---|---|---|
+| fuel 600 → 900 K | −810 pcm | 6.5 pcm |
+| 10 % void | −622 pcm | 13.2 pcm |
+| (k∞ itself) | — | 507 pcm |
+
+**Answer to the project question:** the evaluated nuclear-data uncertainty mainly shifts the *absolute* multiplication factor (~500 pcm, 1σ). The *feedback* that makes the reactor self-limiting is robust to it: the Doppler and void effects carry 1–2 % uncertainty and keep their sign in every sample. What decides the coefficients is the physics model. A fixed spectrum gets the void sign wrong.
+
+**Limitations:**
+- The cell is homogenised, infinite-medium and one-temperature for the moderator. There is no thermal-scattering law S(α,β).
+- Not included: fission-spectrum (MF=35) and inelastic uncertainties, and cross-material covariances beyond U-235/U-238 fission.
+- So absolute values (k∞ 1.38, α_V −62 pcm/%void) are proxy values. The *relative* conclusions (data vs model form, the uncertainty owners) are the result.
+
+---
+
+## 14. Big-data view: cost of the dense data
 
 (How the pipeline is distributed, and every failure and fix along the way, is in [`bigdata_architecture.md`](bigdata_architecture.md).)
 
@@ -767,12 +862,12 @@ k∞ is computed with the fuel (U-235, U-238) at temperature T and the moderator
 
 ---
 
-## 14. Suggested slide outline
+## 15. Suggested slide outline
 
 | # | Slide title | One-line message | Visual |
 |---|---|---|---|
 | 1 | Sparse vs dense cross sections | MF=3 has no resonances; POINT2025 has 39× more points and a physical k∞ (1.005 vs 0.664) | `endf_vs_point2025_curves.png` + table §2 |
-| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §13 |
+| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §14 |
 | 3 | PCA vs AE on dense data | PCA more accurate and ~1000× cheaper; AE's zero-mask advantage is gone | `endf_vs_point2025_compressors.png` |
 | 4 | The hidden bias: Jensen's inequality | log-space models under-count U-238 capture 6.94 → 0.9–1.9 b → k∞ +50–75 % | table §4 (U-238 row) |
 | 5 | Anchored latent MC | anchoring removes the bias; spread depends on the prior | `endf_vs_point2025_kinf.png` |
@@ -790,11 +885,14 @@ k∞ is computed with the fuel (U-235, U-238) at temperature T and the moderator
 | 17 | Energy resolution of the latent space | integrals exact (< 0.3 %), but only ~3–6 groups of energy resolution | `sens_profiles.png` + `sens_resolution.png` |
 | 18 | Scale-up: 5 temperatures | 2,790 files, 4.9 GB → 152 M rows in one Spark job; 4.4× on 8 cores; skew and memory are the limits | `scale_spark.png` + tables §12.1 |
 | 19 | Doppler feedback from the data | α_D = −0.9 → −0.7 pcm/K ∝ 1/√T; invisible at infinite dilution; latent space 14–42 % low or wrong sign | `scale_doppler.png` |
-| 20 | Takeaways and next steps | see §15 | — |
+| 20 | Safety coefficients under uncertainty | α_D −2.70 ± 0.02 pcm/K, α_V −62 ± 1.3 pcm/%void: 1–2 %, vs 507 pcm on k∞; states correlate at 0.9995 | `coef_distributions.png` + table §13.2 |
+| 21 | Model form beats nuclear data | fixed-spectrum FOMs flip the void sign; FOM choice moves α_D 4× | `coef_model_vs_data.png` |
+| 22 | Who owns the uncertainty | k∞: U-235 ν̄; α_D: U-238 capture; α_V: hydrogen | `coef_contributions.png` |
+| 23 | Takeaways and next steps | see §16 | — |
 
 ---
 
-## 15. Takeaways and next steps
+## 16. Takeaways and next steps
 
 1. Use POINT2025, with bin-averaged resampling, for every physics statement.
 2. Use PCA, not the AE, on dense data. Deep compression is a negative result here: the linear latent space wins on every test, so a linear representation is sufficient for this data.
@@ -804,7 +902,8 @@ k∞ is computed with the fuel (U-235, U-238) at temperature T and the moderator
 6. Judge compressors with a shape-sensitive FOM (`--fom shielded`). Integral-only metrics hide smeared resonances, and they over-weight U-238 capture in the uncertainty.
 7. The supported claim: **a 64-dimensional PCA latent space per curve carries the evaluated uncertainty of 92 % of the library's QoIs.** The remaining 8 % sit in the resonance region and in barely uncertain QoIs.
 8. The latent space has the energy resolution of a few groups. Compute energy-resolved sensitivities in full space (seconds on Spark), and use the latent space for propagation to integral quantities.
-9. Temperature (Doppler) effects are resonance-shape effects. Run them on the full-space data, with the shielded FOM.
+9. Temperature (Doppler) effects are resonance-shape effects. Run them on the full-space data, with a shape-sensitive FOM.
+10. For safety coefficients, use a FOM whose spectrum responds to the state (`--fom balance`). Nuclear data move the coefficients by 1–2 %; the model form moves them by factors and signs.
 
 Next steps:
 - Generalise to **several energy bands with exact means** (multigroup-preserving), and wire this in as a pipeline compressor option.
@@ -828,6 +927,7 @@ docker compose exec dev python -m heisenbig.library_uq --run data/processed/poin
 # repeats: see the commands at the top of notebooks/07_error_bars.ipynb
 docker compose exec dev python -m heisenbig.sensitivity --run data/processed/point2025-293.6K --fom shielded   # and --fom dilute
 bash scripts/download_point2025.sh 0K 600K 900K 1200K
+docker compose exec dev python -m heisenbig.coefficients --fom balance        # + --no-scattering; and --fom shielded
 docker compose exec dev python -m heisenbig.multitemp --temps 0K 293.6K 600K 900K 1200K --out data/processed/point2025-multiT
 docker compose exec -e CORES="1 2 4 8 10" dev bash scripts/spark_scaling.sh 293.6K
 # then run notebooks 02_endf_vs_point2025 … 09_scale_up

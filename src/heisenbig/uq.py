@@ -58,6 +58,21 @@ capture that the infinite-dilution proxy counts (⟨σc⟩ 6.9 → 1.3 b on POIN
 compressor that keeps integrals but smears resonances no longer reproduces k_inf. It is still
 a one-group proxy with a fixed spectrum shape, not a lattice calculation.
 
+``fom="balance"`` replaces the fixed spectrum by an infinite-medium slowing-down balance
+(homogeneous narrow-resonance theory, as in the textbook resonance-escape probability):
+
+* fission neutrons are born with a Watt spectrum χ and slow down; in each energy bin above
+  0.625 eV the fraction absorbed is 1 − exp(−a), with a = Σ_a Σ_p / (ξΣ_p Σ_t) · Δu
+  (Δu = bin width in lethargy, ξΣ_p = moderating power, Σ_p = the potential scattering of
+  the shielded FOM, Σ_t from the MT1 totals);
+* the neutrons that reach 0.625 eV are absorbed in a Maxwellian thermal spectrum;
+* each neutron is absorbed exactly once, so k_inf = Σ (absorbed in bin) · νΣ_f/Σ_a per
+  source neutron.
+
+The flux spectrum therefore responds to absorption and to the moderator density. That is
+what reactivity *coefficients* need: with a fixed spectrum, removing water only removes H
+capture and the void coefficient comes out positive.
+
 CAVEAT: with ``--source endf`` (MF=3 only) the resolved resonance region holds
 only a background, so absolute k_inf is not physical. ``--source point``
 (POINT2025) has the resonances; k_inf is then infinite-dilution (no resonance
@@ -99,6 +114,9 @@ NU_FALLBACK = {"U235": 2.43, "U238": 2.8}
 FOM_MTS = (18, 102)
 SHIELD_RANGE = (0.625, 1e6)        # eV, where the NR self-shielding factor is applied
 SHIELDED = ("U235", "U238")        # nuclides whose total is replaced by σ_p in Σ_ref
+# mean logarithmic energy decrement per elastic collision, ξ = 1 + α ln α / (1 − α), α = ((A−1)/(A+1))²
+XI = {"H1": 1.0, "O16": 0.1201, "U235": 0.008473, "U238": 0.008370}
+E_THERMAL = 0.625                  # eV, thermal cut-off of the balance FOM
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +137,16 @@ class FluxSpec:
     frac_fission: float = 0.40
     watt_a: float = 0.988e6
     watt_b: float = 2.249e-6
+
+
+def maxwellian(e: np.ndarray, kT: float = 0.0253) -> np.ndarray:
+    x = e / kT
+    return x / kT * np.exp(-np.minimum(x, 700))
+
+
+def watt(e: np.ndarray, a: float = 0.988e6, b: float = 2.249e-6) -> np.ndarray:
+    with np.errstate(over="ignore"):
+        return np.exp(-e / a) * np.sinh(np.sqrt(b * e))
 
 
 def trapz_weights(e: np.ndarray) -> np.ndarray:
@@ -170,6 +198,38 @@ def k_inf(sig_f: dict, sig_c: dict, nu: dict, densities: dict, w: np.ndarray) ->
     return np.asarray(prod) / np.asarray(absn)
 
 
+def balance_kinf(energies: np.ndarray, sig_f: dict, sig_c: dict, tot: dict, el: dict, densities: dict,
+                 nu: dict, sigma_p: dict, chi: np.ndarray, maxw: np.ndarray, du: np.ndarray,
+                 e_th: float = E_THERMAL) -> np.ndarray:
+    """Slowing-down balance k_inf (module doc). Cross sections are nuclide → [..., N];
+    ``el`` holds the elastic σ of the nuclides without a constant σ_p (the moderator);
+    ``chi`` / ``maxw`` are source and thermal-flux weights per grid point (· ΔE)."""
+    def mix(get):
+        return sum(n * get(nuc) for nuc, n in densities.items())
+    zero = np.zeros_like(energies)
+    Sa = mix(lambda n: np.asarray(sig_f.get(n, zero)) + np.asarray(sig_c.get(n, zero)))
+    nSf = mix(lambda n: np.asarray(nu.get(n, 0.0)) * np.asarray(sig_f.get(n, zero)))
+    St = mix(lambda n: np.asarray(tot[n]))
+    sp = {n: (sigma_p[n] if n in sigma_p else np.asarray(el[n])) for n in densities}
+    Sp = sum(densities[n] * sp[n] for n in densities)
+    M = sum(densities[n] * XI[n] * sp[n] for n in densities)
+    Sa, nSf, St = np.broadcast_arrays(Sa, nSf, St)
+    Sp, M = np.broadcast_to(Sp, Sa.shape), np.broadcast_to(M, Sa.shape)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r = np.where(Sa > 0, nSf / Sa, 0.0)
+        a = np.where(St > 0, Sa * Sp / (M * St), 0.0) * du
+    ep = energies >= e_th
+    a_d, r_d, s_d = a[..., ep][..., ::-1], r[..., ep][..., ::-1], chi[ep][::-1]   # top → bottom
+    L = np.cumsum(a_d, axis=-1) - a_d                                             # attenuation before a bin
+    G = np.exp(-L) * np.cumsum(s_d * np.exp(L), axis=-1)                          # neutrons present in a bin
+    absorbed = G * -np.expm1(-a_d)
+    prod_fast = np.sum(absorbed * r_d, axis=-1)
+    q_th = G[..., -1] * np.exp(-a_d[..., -1])
+    th = ~ep
+    R_th = np.sum(nSf[..., th] * maxw[th], axis=-1) / np.sum(Sa[..., th] * maxw[th], axis=-1)
+    return (prod_fast + q_th * R_th) / s_d.sum()
+
+
 def shielding_factor(energies: np.ndarray, tot: dict, densities: dict, sigma_p: dict,
                      erange: tuple = SHIELD_RANGE) -> np.ndarray:
     """NR self-shielding factor Σ_ref/Σ_t (module doc). tot: nuclide → σ_t [..., N]."""
@@ -203,7 +263,7 @@ class UQConfig:
     batch_size: int = 250
     target_rel_pert: float = 0.0075      # RMS relative xs perturbation (0.75 %)
     corr_len_decades: float = 0.5        # full-space correlation length in log10(E)
-    fom: str = "dilute"                  # "dilute" (infinite dilution) | "shielded" (NR self-shielding)
+    fom: str = "dilute"                  # "dilute" | "shielded" (NR self-shielding) | "balance" (slowing-down balance)
     full_corr_n: int = 2000              # max points for the full-space correlation factor
     max_batch_values: int = 4_000_000    # cap on samples·rows·N per Spark task (memory)
     torch_partitions: int = 4            # max concurrent tasks for torch-model methods (memory)
@@ -223,11 +283,16 @@ def _fom_from_rows(xs_rows: np.ndarray, ctx: dict, nu: dict | None = None) -> np
     for r, (nuc, mt) in enumerate(ctx["rows"]):
         (sig_f if mt == 18 else sig_c)[nuc] = xs_rows[:, r, :]
     w = ctx["w"]
-    if ctx.get("fom", "dilute") == "shielded":
+    fom = ctx.get("fom", "dilute")
+    if fom in ("shielded", "balance"):
         # Σ_t moves with the σf/σc rows: σ_t = σ_t,base + (σ_row − σ_row,base)
         tot = {n: np.asarray(t) for n, t in ctx["tot_base"].items()}
         for r, (nuc, _) in enumerate(ctx["rows"]):
             tot[nuc] = tot[nuc] + (xs_rows[:, r, :] - ctx["xs_base"][r])
+    if fom == "balance":
+        return balance_kinf(ctx["energies"], sig_f, sig_c, tot, ctx["el_base"], ctx["densities"],
+                            ctx["nu"] if nu is None else nu, ctx["sigma_p"], ctx["chi"], ctx["maxw"], ctx["du"])
+    if fom == "shielded":
         f = shielding_factor(ctx["energies"], tot, ctx["densities"], ctx["sigma_p"])
         w = ctx["phi_dE"] * f
         w = w / w.sum(axis=-1, keepdims=True)
@@ -407,18 +472,24 @@ def fom_context(meta, X: np.ndarray, energies: np.ndarray, raw_dir: str | Path,
         "sigma_f": cfg.target_rel_pert / math.log(10),
     }
     tot_orig = None
-    if cfg.fom == "shielded":
+    if cfg.fom in ("shielded", "balance"):
         def row_of(n, mt):
             hit = np.flatnonzero((meta["nuclide"] == n) & (meta["mt"] == mt))
             if not len(hit):
-                raise ValueError(f"fom=shielded needs {n} MT{mt} in the wide table")
+                raise ValueError(f"fom={cfg.fom} needs {n} MT{mt} in the wide table")
             return X[int(hit[0])]
         tot_orig = {n: row_of(n, 1) for n in cfg.densities}
         win = (energies >= 1.0) & (energies <= 1e4)
         sigma_p = {n: float(np.median(row_of(n, 2)[win])) for n in SHIELDED if n in cfg.densities}
-        base = base | {"fom": "shielded", "energies": energies, "phi_dE": phi * trapz_weights(energies),
+        base = base | {"fom": cfg.fom, "energies": energies, "phi_dE": phi * trapz_weights(energies),
                        "sigma_p": sigma_p, "tot_base": tot_orig, "xs_base": xs_orig}
-        log.info("shielded FOM: σ_p %s", {k: round(v, 2) for k, v in sigma_p.items()})
+        if cfg.fom == "balance":
+            dE = trapz_weights(energies)
+            base |= {"el_base": {n: row_of(n, 2) for n in cfg.densities if n not in sigma_p},
+                     "chi": watt(energies, cfg.flux.watt_a, cfg.flux.watt_b) * dE,
+                     "maxw": maxwellian(energies, cfg.flux.kT) * dE,
+                     "du": np.gradient(np.log(energies))}
+        log.info("%s FOM: σ_p %s", cfg.fom, {k: round(v, 2) for k, v in sigma_p.items()})
     elif cfg.fom != "dilute":
         raise ValueError(f"unknown fom {cfg.fom!r}")
     return rows, base, tot_orig, nu_src

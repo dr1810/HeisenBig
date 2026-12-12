@@ -296,3 +296,72 @@ def test_multitemp_keeps_temperatures_apart_and_doppler_is_negative(tmp_path):
     d = s["analysis"]["doppler"][0]
     assert d["alpha_shielded_pcm_per_k"] < 0
     assert abs(d["alpha_dilute_pcm_per_k"]) < abs(d["alpha_shielded_pcm_per_k"])
+
+
+# ---------------------------------------------------------------------------
+# slowing-down balance FOM and reactivity coefficients (heisenbig.coefficients)
+# ---------------------------------------------------------------------------
+def _balance_args(e, absorber_peak=0.0, moderator=4e-2):
+    """Toy cell: fissile 1/v absorber + a capture resonance at 30 eV in a non-absorbing moderator."""
+    dE = uq.trapz_weights(e)
+    sf = 50.0 * np.sqrt(0.0253 / e)
+    sc = np.where(np.abs(np.log(e / 30.0)) < 0.02, absorber_peak, 0.0) + 1e-3
+    dens = {"U235": 1e-3, "U238": 2e-2, "H1": moderator}
+    return dict(energies=e, sig_f={"U235": sf}, sig_c={"U238": sc},
+                tot={"U235": sf + 10.0, "U238": sc + 10.0, "H1": np.full_like(e, 20.0)},
+                el={"H1": np.full_like(e, 20.0)}, densities=dens, nu={"U235": 2.4},
+                sigma_p={"U235": 10.0, "U238": 10.0}, chi=uq.watt(e) * dE, maxw=uq.maxwellian(e) * dE,
+                du=np.gradient(np.log(e)))
+
+
+def test_balance_kinf_without_epithermal_absorption_is_thermal_eta():
+    e = grid.Grid(n=3000).energies
+    args = _balance_args(e)
+    args["sig_f"] = {"U235": np.where(e < uq.E_THERMAL, args["sig_f"]["U235"], 0.0)}
+    k = float(uq.balance_kinf(**args))
+    th = e < uq.E_THERMAL
+    sf, sc, m = args["sig_f"]["U235"][th], args["sig_c"]["U238"][th], args["maxw"][th]
+    eta_f = 2.4 * 1e-3 * (sf @ m) / (1e-3 * (sf @ m) + 2e-2 * (sc @ m))
+    assert k == pytest.approx(eta_f, rel=1e-3)                  # every neutron reaches thermal
+
+
+def test_balance_kinf_resonance_escape_depends_on_moderation():
+    """A capture resonance costs reactivity; more moderator → better resonance escape."""
+    e = grid.Grid(n=3000).energies
+    k_none = float(uq.balance_kinf(**_balance_args(e)))
+    k_res = float(uq.balance_kinf(**_balance_args(e, absorber_peak=5e3)))
+    k_res_more_mod = float(uq.balance_kinf(**_balance_args(e, absorber_peak=5e3, moderator=8e-2)))
+    assert k_res < k_none
+    assert k_res_more_mod > k_res                                # undermoderated → negative void effect
+
+
+def test_generic_sensitivities_match_uq_for_row_targets():
+    from heisenbig import coefficients as co
+
+    e, ctx = _sens_ctx()
+    prior = _toy_prior(np.diag([1e-4, 4e-4, 2.5e-3, 9e-4]))
+    prior.params = [("U235", 18), ("U238", 102)]
+    pmap = [(0, prior.grid_index(e)[0]), (1, prior.grid_index(e)[1])]
+    np.testing.assert_allclose(co.sensitivities(ctx, pmap, 4), uq.fom_sensitivities(ctx | {"prior_map": pmap}, 4),
+                               rtol=1e-6, atol=1e-10)
+
+
+@pytest.mark.skipif(not (DATA / "processed/point2025-multiT/xs_wide").exists(),
+                    reason="run heisenbig.multitemp with 293.6K 600K 900K first")
+def test_reactivity_coefficients_have_physical_signs(tmp_path):
+    from heisenbig import coefficients as co, grid as g
+    from heisenbig.spark import get_spark
+
+    spark = get_spark(**{"spark.sql.parquet.columnarReaderBatchSize": "256"})
+    multi = DATA / "processed/point2025-multiT"
+    E = g.Grid.load(multi / "xs_wide_grid.json").energies
+    names = ",".join(f"'{n}'" for n in (*co.FUEL, *co.MODERATOR))
+    slices = {T: tuple(x.reset_index(drop=True) if hasattr(x, "reset_index") else x for x in
+                       g.load_wide(spark, str(multi / "xs_wide"), f"temperature_k = {T} AND nuclide IN ({names})"))
+              for T in (293.6, 600.0, 900.0)}
+    cfg = co.CoefConfig(n_samples=40, batch=20, scattering=False)
+    s = co.run(spark, slices, E, DATA / "raw/point2025/293.6K", RAW, {}, cfg, tmp_path)
+    q = s["quantities"]
+    assert q["alpha_D"]["nominal"] < 0 and q["alpha_V"]["nominal"] < 0
+    assert 1.2 < s["nominal"]["k"]["ref"] < 1.6
+    assert q["alpha_D"]["mc_std"] == pytest.approx(q["alpha_D"]["first_order_std"], rel=0.35)  # 40 samples
