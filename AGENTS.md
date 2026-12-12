@@ -55,7 +55,8 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline),
                          test_covariance.py (MF=33 prior)
-docs/                  ← longer notes: endf_vs_point2025.md (lab notes), experiments_report.md
+docs/                  ← longer notes: bigdata_architecture.md (distribution design, lessons learned),
+                         endf_vs_point2025.md (lab notes), experiments_report.md
                          (report/slide-ready summary of all experiments), figures/ (PNGs it embeds)
 data/                  ← git-ignored. raw/, processed/, downloads/
 ```

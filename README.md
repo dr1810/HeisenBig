@@ -131,7 +131,7 @@ Details: [docs/experiments_report.md](docs/experiments_report.md) §9, `notebook
 
 **Scale-up (`python -m heisenbig.multitemp --temps 0K 293.6K 600K 900K 1200K`).** Five POINT2025 temperatures go through one Spark job.
 - **Volume:** 2,790 files and 4.9 GB of text become 152 M rows in 556 s. Stage 1 scales to 4.4× on 8 cores (`scripts/spark_scaling.sh`).
-- **Physics:** the fuel-temperature (Doppler) coefficient is −0.9 to −0.7 pcm/K, ∝ 1/√T. It is invisible at infinite dilution, and the PCA latent space gets it 14–42 % too small. Details: §12 of the report, `notebooks/09_scale_up.ipynb`.
+- **Physics:** the fuel-temperature (Doppler) coefficient is −0.9 to −0.7 pcm/K, ∝ 1/√T. It is invisible at infinite dilution, and the PCA latent space gets it 14–42 % too small. Details: §12 of the report, `notebooks/09_scale_up.ipynb`. What broke along the way, and how the pipeline is distributed: [docs/bigdata_architecture.md](docs/bigdata_architecture.md).
 
 Deep compression (the MLP autoencoder) is a negative result on this data: linear PCA wins on every test. Details: [docs/experiments_report.md](docs/experiments_report.md) §11, `notebooks/08_energy_sensitivity.ipynb`.
 

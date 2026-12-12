@@ -744,6 +744,8 @@ k∞ is computed with the fuel (U-235, U-238) at temperature T and the moderator
 
 ## 13. Big-data view: cost of the dense data
 
+(How the pipeline is distributed, and every failure and fix along the way, is in [`bigdata_architecture.md`](bigdata_architecture.md).)
+
 | Wall clock | ENDF MF=3 | POINT2025 |
 |---|---|---|
 | stage 1 ETL (Spark, 558 tasks) | 35 s | 50 s |
