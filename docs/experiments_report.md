@@ -10,11 +10,12 @@ This file collects the experiments run after the thin end-to-end pipeline, in a 
 - a figure of merit that sees resonance shapes (narrow-resonance self-shielding);
 - the project claim tested on the whole library: does the latent space carry the evaluated uncertainty of every curve?
 - error bars from repeated seeds and splits;
-- stage 4: what "+0.5 % at energy E" does to k∞, in full space and through the latent space.
+- stage 4: what "+0.5 % at energy E" does to k∞, in full space and through the latent space;
+- scale-up: five temperatures (152 M rows) in one Spark job, strong scaling, and the Doppler coefficient.
 
-Each section has a **key message**, the numbers, and the figure to use. §13 gives a suggested slide outline.
+Each section has a **key message**, the numbers, and the figure to use. §14 gives a suggested slide outline.
 
-All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb`, `notebooks/05_shielded_fom.ipynb`, `notebooks/06_library_uq.ipynb`, `notebooks/07_error_bars.ipynb` and `notebooks/08_energy_sensitivity.ipynb`.
+All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`endf_vs_point2025.md`](endf_vs_point2025.md). The source notebooks are `notebooks/02_endf_vs_point2025.ipynb`, `notebooks/03_rrr_linear.ipynb`, `notebooks/04_mf33_prior.ipynb`, `notebooks/05_shielded_fom.ipynb`, `notebooks/06_library_uq.ipynb`, `notebooks/07_error_bars.ipynb`, `notebooks/08_energy_sensitivity.ipynb` and `notebooks/09_scale_up.ipynb`.
 
 ---
 
@@ -56,7 +57,11 @@ All figures are in [`docs/figures/`](figures/). The detailed lab notes are in [`
    - Through PCA, the whole-row sensitivity is within 0.3 % of full space.
    - But a localised perturbation is smeared. The profile error is ≤ 10 % only at ≤ 6 groups, and 30–70 % at 15–300 groups.
    - Self-shielding also flips the physics: +0.5 % U-238 capture at the 6.67 eV resonance costs 72 pcm at infinite dilution but only 4 pcm when shielded.
-10. **Deep compression is a negative result on this data.** The linear PCA beats the autoencoder on every test: reconstruction, nominal k∞, library UQ (92 % vs 29 %) and sensitivity profiles. A linear latent space is sufficient here.
+10. **Scale-up: 5 temperatures, 2,790 files, 4.9 GB of text → 152 M rows in one Spark job.**
+    - Stage 1 takes 556 s and stage 2 takes 264 s on the 12 GB Docker VM.
+    - Stage 1 scales to 4.4× on 8 cores.
+    - The data give a negative fuel-temperature (Doppler) coefficient of −0.9 to −0.7 pcm/K that follows 1/√T. Infinite dilution sees no Doppler effect at all. The PCA latent space gets it 14–42 % too small, or with the wrong sign.
+11. **Deep compression is a negative result on this data.** The linear PCA beats the autoencoder on every test: reconstruction, nominal k∞, library UQ (92 % vs 29 %) and sensitivity profiles. A linear latent space is sufficient here.
 
 ---
 
@@ -670,7 +675,74 @@ With self-shielding, **94 % of the 490 pcm comes from the thermal range**: therm
 
 ---
 
-## 12. Big-data view: cost of the dense data
+## 12. Experiment K — scale-up: five temperatures, Spark scaling, and the Doppler coefficient
+
+**Setup** (`heisenbig/multitemp.py`, `scripts/spark_scaling.sh`):
+- **Data:** POINT2025 at 0 K, 293.6 K, 600 K, 900 K and 1200 K, i.e. 5 × 558 = 2,790 files. 0 K is the reconstructed but unbroadened data, the densest form.
+- **Pipeline:** one ETL job over all directories and one resampling job, with `temperature_k` part of the curve key.
+- **Analysis:** one temperature slice at a time, so the driver never holds more than 1,758 × 20,000 values.
+
+### 12.1 Data volume and Spark performance
+
+| | value |
+|---|---|
+| input | 2,790 files, **4.93 GB** of ENDF text |
+| stage 1 output | **151.8 M** long rows, 2.99 GB Parquet; 0 failures |
+| stage 1 time | 556 s (273 k rows/s) |
+| stage 2 | 8,790 curves × 20,000 bin averages, 264 s → 1.41 GB |
+| largest single curve | U-238 (n,γ) at 0 K: **1.79 M points** (108 k at 1200 K) |
+
+| T | long rows | mean points per curve | U-238 (n,γ) points |
+|---|---|---|---|
+| 0 K | 75.2 M | 42,782 | 1,786,851 |
+| 293.6 K | 21.0 M | 11,962 | 211,133 |
+| 600 K | 19.4 M | 11,061 | 153,678 |
+| 900 K | 18.4 M | 10,487 | 126,088 |
+| 1200 K | 17.7 M | 10,079 | 108,037 |
+
+Doppler broadening merges resonance structure, so higher temperatures need fewer points. The 0 K data alone are half of all rows.
+
+**Strong scaling of stage 1** (293.6 K, 558 files, 21 M rows):
+
+| local cores | 1 | 2 | 4 | 8 | 10 |
+|---|---|---|---|---|---|
+| time [s] | 156 | 83 | 49 | 36 | 35 |
+| speedup | 1.0 | 1.87 | 3.17 | 4.37 | 4.43 |
+| efficiency | 100 % | 94 % | 79 % | 55 % | 44 % |
+
+![spark](figures/scale_spark.png)
+
+- **Near-linear to 4 cores, then a plateau at ~4.4×.** One task parses one file, and file sizes are very skewed: the largest (U-238, Pu-239, …) hold ~10⁵–10⁶ points. A few long tasks therefore set the floor, together with the shared Parquet write and the Docker VM's I/O.
+- **Throughput drops with the 0 K data.** The 5-temperature job runs at 273 k rows/s versus 597 k rows/s for 293.6 K alone. Its files are 3.5× larger on average, so the skew is worse. Splitting big curves inside a file, rather than one task per file, would be the next step.
+- **Memory was the practical limit on the 12 GB VM, not CPU.** Two failures were fixed along the way:
+  - the analysis driver held several temperature slices at once (fixed by freeing each slice);
+  - Spark's default Parquet batch of 4,096 rows needs ~650 MB per task for 20,000-value rows (fixed with a 256-row batch).
+
+### 12.2 The Doppler coefficient
+
+k∞ is computed with the fuel (U-235, U-238) at temperature T and the moderator at 293.6 K, using both figures of merit. Its slope, α_D = dρ/dT, is the fuel-temperature coefficient: the prompt negative feedback that makes an LWR self-limiting.
+
+![doppler](figures/scale_doppler.png)
+
+| T interval | α_D, shielded FOM | α_D, infinite dilution | α_D via PCA basis (293.6 K) | α_D via PCA basis (all T) |
+|---|---|---|---|---|
+| 293.6 → 600 K | **−0.91 pcm/K** | +0.05 | −0.78 | +0.09 |
+| 600 → 900 K | **−0.75 pcm/K** | +0.06 | −0.48 | +2.05 |
+| 900 → 1200 K | **−0.66 pcm/K** | +0.06 | −0.38 | +2.50 |
+
+**Key message:**
+- **The dense data reproduce the physics of Doppler feedback.**
+  - The coefficient is negative, and its magnitude falls with temperature as α ≈ −20/√T, the textbook behaviour.
+  - Its size is smaller than the −2 to −4 pcm/K of a real UO₂ lattice. A homogenised mixture has weaker resonance self-shielding than a fuel pin, so this is expected for the proxy.
+- **Infinite dilution cannot see Doppler at all** (≈ 0). Broadening conserves resonance integrals, so a Doppler study needs the shielded FOM.
+- **The latent space does not carry the temperature effect.**
+  - The 293.6 K basis gets the sign but is 14–42 % too small; the error grows with temperature.
+  - A basis fitted on all temperatures gets the *wrong sign*. Its components are spent on the extreme 0 K resonance spikes, and its nominal k∞ is off by −21 to −23 %.
+  - Doppler is a pure resonance-*shape* effect, the same weakness as in Experiments G and J. Temperature studies should run on the full-space data, which Spark handles in minutes.
+
+---
+
+## 13. Big-data view: cost of the dense data
 
 | Wall clock | ENDF MF=3 | POINT2025 |
 |---|---|---|
@@ -693,12 +765,12 @@ With self-shielding, **94 % of the 490 pcm comes from the thermal range**: therm
 
 ---
 
-## 13. Suggested slide outline
+## 14. Suggested slide outline
 
 | # | Slide title | One-line message | Visual |
 |---|---|---|---|
 | 1 | Sparse vs dense cross sections | MF=3 has no resonances; POINT2025 has 39× more points and a physical k∞ (1.005 vs 0.664) | `endf_vs_point2025_curves.png` + table §2 |
-| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §12 |
+| 2 | Spark handles the growth | 21 M rows, ETL 50 s; bottleneck moves to the model | table §13 |
 | 3 | PCA vs AE on dense data | PCA more accurate and ~1000× cheaper; AE's zero-mask advantage is gone | `endf_vs_point2025_compressors.png` |
 | 4 | The hidden bias: Jensen's inequality | log-space models under-count U-238 capture 6.94 → 0.9–1.9 b → k∞ +50–75 % | table §4 (U-238 row) |
 | 5 | Anchored latent MC | anchoring removes the bias; spread depends on the prior | `endf_vs_point2025_kinf.png` |
@@ -714,11 +786,13 @@ With self-shielding, **94 % of the 490 pcm comes from the thermal range**: therm
 | 15 | Are these numbers stable? | 5 seeds/splits: PCA 92.1 ± 0.3 %, AE 29.5 ± 0.6 %; bootstrap CIs on all k∞ results | tables §10 |
 | 16 | "+0.5 % at energy E" | U-238 capture at 6.67 eV: −72 pcm (dilute) vs −4 pcm (shielded); 94 % of the uncertainty is thermal | `sens_u238_dilute_vs_shielded.png` + `sens_uncertainty_density.png` |
 | 17 | Energy resolution of the latent space | integrals exact (< 0.3 %), but only ~3–6 groups of energy resolution | `sens_profiles.png` + `sens_resolution.png` |
-| 18 | Takeaways and next steps | see §14 | — |
+| 18 | Scale-up: 5 temperatures | 2,790 files, 4.9 GB → 152 M rows in one Spark job; 4.4× on 8 cores; skew and memory are the limits | `scale_spark.png` + tables §12.1 |
+| 19 | Doppler feedback from the data | α_D = −0.9 → −0.7 pcm/K ∝ 1/√T; invisible at infinite dilution; latent space 14–42 % low or wrong sign | `scale_doppler.png` |
+| 20 | Takeaways and next steps | see §15 | — |
 
 ---
 
-## 14. Takeaways and next steps
+## 15. Takeaways and next steps
 
 1. Use POINT2025, with bin-averaged resampling, for every physics statement.
 2. Use PCA, not the AE, on dense data. Deep compression is a negative result here: the linear latent space wins on every test, so a linear representation is sufficient for this data.
@@ -728,6 +802,7 @@ With self-shielding, **94 % of the 490 pcm comes from the thermal range**: therm
 6. Judge compressors with a shape-sensitive FOM (`--fom shielded`). Integral-only metrics hide smeared resonances, and they over-weight U-238 capture in the uncertainty.
 7. The supported claim: **a 64-dimensional PCA latent space per curve carries the evaluated uncertainty of 92 % of the library's QoIs.** The remaining 8 % sit in the resonance region and in barely uncertain QoIs.
 8. The latent space has the energy resolution of a few groups. Compute energy-resolved sensitivities in full space (seconds on Spark), and use the latent space for propagation to integral quantities.
+9. Temperature (Doppler) effects are resonance-shape effects. Run them on the full-space data, with the shielded FOM.
 
 Next steps:
 - Generalise to **several energy bands with exact means** (multigroup-preserving), and wire this in as a pipeline compressor option.
@@ -735,6 +810,7 @@ Next steps:
 - **AE split repeats** (~12 min per k per split) would complete the error bars. Every other headline number now has one.
 - For energy-resolved sensitivities *through* a compact space, a representation with local support would be needed, e.g. per-nuclide or wavelet bases, or resonance-parameter (MF=2/MF=32) space.
 - If time allows: a different deep-compression experiment (the current MLP AE is a negative result).
+- **Spark ETL skew:** split the largest curves into several tasks (or use one task per curve, not per file) to get past the 4.4× plateau. Then run on the course cluster.
 
 ## Reproduce
 
@@ -749,5 +825,8 @@ docker compose exec dev python -m heisenbig.pipeline --source point --compressor
 docker compose exec dev python -m heisenbig.library_uq --run data/processed/point2025-293.6K --n-samples 300 --compressors pca pca_split ae
 # repeats: see the commands at the top of notebooks/07_error_bars.ipynb
 docker compose exec dev python -m heisenbig.sensitivity --run data/processed/point2025-293.6K --fom shielded   # and --fom dilute
-# then run notebooks 02_endf_vs_point2025 … 08_energy_sensitivity
+bash scripts/download_point2025.sh 0K 600K 900K 1200K
+docker compose exec dev python -m heisenbig.multitemp --temps 0K 293.6K 600K 900K 1200K --out data/processed/point2025-multiT
+docker compose exec -e CORES="1 2 4 8 10" dev bash scripts/spark_scaling.sh 293.6K
+# then run notebooks 02_endf_vs_point2025 … 09_scale_up
 ```

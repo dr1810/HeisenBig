@@ -273,3 +273,26 @@ def test_bin_sensitivities_add_up_and_lossless_latent_matches():
     a, b = 1e-3 * sf, 2e-2 * sc
     assert full.sum() == pytest.approx(1 - a / (a + b), rel=2e-3)
     assert recs[recs.param == "U235/nu"].s.sum() == pytest.approx(1.0, rel=3e-3)
+
+
+# ---------------------------------------------------------------------------
+# scale-up: several POINT2025 temperatures in one run (heisenbig.multitemp)
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(not (DATA / "raw/point2025/600K/ZA092238").exists()
+                    or not (DATA / "raw/point2025/293.6K/ZA092238").exists(),
+                    reason="run scripts/download_point2025.sh 293.6K 600K first")
+def test_multitemp_keeps_temperatures_apart_and_doppler_is_negative(tmp_path):
+    from heisenbig import multitemp
+
+    out = tmp_path / "mt"
+    multitemp.main(["--temps", "293.6K", "600K", "--out", str(out), "--n-grid", "2000", "--k", "8",
+                    "--nuclides", "U235", "U238", "H1", "O16", "Fe56", "Pu239"])
+    s = json.loads((out / "multitemp_summary.json").read_text())
+    assert s["etl"]["failed"] == 0 and len(s["rows_per_temperature"]) == 2
+    assert s["grid"]["rows"] == s["etl"]["curves"] == 2 * 21      # (nuclide, MT, T) curves, 21 per T
+    t = s["analysis"]["per_temperature"]
+    assert [r["temperature_k"] for r in t] == [293.6, 600.0]
+    # Doppler broadening: same integrals (dilute k nearly flat), stronger U-238 absorption when shielded
+    d = s["analysis"]["doppler"][0]
+    assert d["alpha_shielded_pcm_per_k"] < 0
+    assert abs(d["alpha_dilute_pcm_per_k"]) < abs(d["alpha_shielded_pcm_per_k"])

@@ -129,6 +129,10 @@ Details: [docs/experiments_report.md](docs/experiments_report.md) §9, `notebook
 - **Energy resolution:** only about 3–6 groups. Localised perturbations are smeared, so energy-resolved sensitivities should be computed in full space.
 - **Self-shielding:** +0.5 % U-238 capture at the 6.67 eV resonance costs 72 pcm at infinite dilution but only 4 pcm when shielded.
 
+**Scale-up (`python -m heisenbig.multitemp --temps 0K 293.6K 600K 900K 1200K`).** Five POINT2025 temperatures go through one Spark job.
+- **Volume:** 2,790 files and 4.9 GB of text become 152 M rows in 556 s. Stage 1 scales to 4.4× on 8 cores (`scripts/spark_scaling.sh`).
+- **Physics:** the fuel-temperature (Doppler) coefficient is −0.9 to −0.7 pcm/K, ∝ 1/√T. It is invisible at infinite dilution, and the PCA latent space gets it 14–42 % too small. Details: §12 of the report, `notebooks/09_scale_up.ipynb`.
+
 Deep compression (the MLP autoencoder) is a negative result on this data: linear PCA wins on every test. Details: [docs/experiments_report.md](docs/experiments_report.md) §11, `notebooks/08_energy_sensitivity.ipynb`.
 
 **Limitations of this version**

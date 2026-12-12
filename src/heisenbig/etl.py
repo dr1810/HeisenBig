@@ -21,6 +21,7 @@ import argparse
 import json
 import logging
 import re
+import time
 from pathlib import Path
 
 import numpy as np
@@ -163,15 +164,19 @@ def parse_endf_file(path: str) -> list[tuple]:
         return [("err", path, f"{type(exc).__name__}: {exc}")]
 
 
-def run_etl(spark, raw_dir: str | Path, out_uri: str, nuclides: list[str] | None = None,
+def run_etl(spark, raw_dir: str | Path | list, out_uri: str, nuclides: list[str] | None = None,
             error_log: str | Path | None = None) -> dict:
-    """Parse ENDF files in parallel and write long Parquet partitioned by nuclide."""
+    """Parse ENDF files in parallel and write long Parquet partitioned by nuclide.
+
+    ``raw_dir`` may be a list of directories, e.g. several POINT2025 temperatures. Their
+    files go through one Spark job; curves are told apart by ``temperature_k``."""
     from pyspark import StorageLevel
     from pyspark.sql import functions as F
     from pyspark.sql import types as T
 
-    files = list_endf_files(raw_dir, nuclides)
-    log.info("ETL: %d ENDF files", len(files))
+    dirs = raw_dir if isinstance(raw_dir, (list, tuple)) else [raw_dir]
+    files = [f for d in dirs for f in list_endf_files(d, nuclides)]
+    log.info("ETL: %d ENDF files from %d dir(s)", len(files), len(dirs))
     sc = spark.sparkContext
     parsed = sc.parallelize(files, numSlices=max(1, len(files))).flatMap(parse_endf_file)
     parsed.persist(StorageLevel.MEMORY_AND_DISK)
@@ -213,7 +218,7 @@ def run_etl(spark, raw_dir: str | Path, out_uri: str, nuclides: list[str] | None
     stats = {
         "files": len(files), "failed": len(errors),
         "rows": written.count(),
-        "curves": written.select("nuclide", "mt").distinct().count(),
+        "curves": written.select("nuclide", "mt", "temperature_k").distinct().count(),
         "nuclides": written.select("nuclide").distinct().count(),
     }
     if error_log:
@@ -227,15 +232,20 @@ def main(argv=None):
     from heisenbig.spark import get_spark
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--raw-dir", default="data/raw/endf-b8.1/neutrons",
-                    help="evaluated library, or a POINT2025 temperature dir (data/raw/point2025/293.6K)")
+    ap.add_argument("--raw-dir", nargs="+", default=["data/raw/endf-b8.1/neutrons"],
+                    help="evaluated library, or POINT2025 temperature dir(s) (data/raw/point2025/293.6K …)")
     ap.add_argument("--out", default="data/processed/xs_long")
     ap.add_argument("--nuclides", nargs="*", help="limit to these nuclides, e.g. U235 H1 (default: all)")
     ap.add_argument("--hdfs", action="store_true", help="write to HDFS (out is then an HDFS path)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     spark = get_spark("heisenbig-etl", hdfs=a.hdfs)
-    print(run_etl(spark, a.raw_dir, a.out, a.nuclides))
+    t0 = time.perf_counter()
+    stats = run_etl(spark, a.raw_dir, a.out, a.nuclides)
+    stats["seconds"] = round(time.perf_counter() - t0, 1)
+    stats["spark_master"] = spark.sparkContext.master
+    stats["default_parallelism"] = spark.sparkContext.defaultParallelism
+    print(json.dumps(stats))
 
 
 if __name__ == "__main__":
