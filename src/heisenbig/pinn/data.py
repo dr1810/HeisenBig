@@ -2,8 +2,9 @@
 
 Layout under ``out_dir``::
 
-    train/collocation/   train/ic/   train/bc/      <- the only data a training loop may read
-    eval/grid/           eval/test/                 <- evaluation only
+    train/collocation/   train/ic/   train/bc/   train/data/   <- what a training loop may read
+    val/val/                                                  <- checkpoint selection
+    eval/grid/           eval/test/                           <- final evaluation only
     metadata.json        problem, point config, engine, counts, checks
 
 Each leaf is a Parquet dataset (a directory of part files from Spark, a single
@@ -26,7 +27,8 @@ import numpy as np
 import pandas as pd
 
 from heisenbig.pinn.physics import HeatProblem
-from heisenbig.pinn.sampling import KINDS, SPLIT, PointConfig, chunk_specs, eval_grid, generate_numpy, sample_chunk
+from heisenbig.pinn.sampling import (KINDS, LABEL, RANDOM_KINDS, SPLIT, PointConfig, chunk_specs, eval_grid,
+                                    generate_numpy, sample_chunk)
 
 log = logging.getLogger(__name__)
 
@@ -64,9 +66,9 @@ def generate_spark(cfg: PointConfig, problem: HeatProblem, out_dir: Path, spark=
         "idx": T.LongType(), "x": T.DoubleType(), "t": T.DoubleType(), "source": T.DoubleType(),
     }
     counts = {}
-    for kind in ("collocation", "ic", "bc", "test"):
+    for kind in RANDOM_KINDS:
         specs = chunk_specs(cfg, (kind,))
-        label = {"ic": "T_target", "bc": "T_target", "test": "T_exact"}.get(kind)
+        label = LABEL.get(kind)
         fields = [T.StructField(k, v, False) for k, v in schema_cols.items()]
         if label:
             fields.append(T.StructField(label, T.DoubleType(), False))
@@ -154,7 +156,7 @@ def load(out_dir: str | Path, kind: str) -> pd.DataFrame:
 
 
 def load_split(out_dir: str | Path, split: str) -> dict[str, pd.DataFrame]:
-    """All kinds of one split ('train' or 'eval')."""
+    """All kinds of one split ('train', 'val' or 'eval')."""
     return {k: load(out_dir, k) for k in KINDS if SPLIT[k] == split}
 
 
@@ -167,11 +169,11 @@ def verify(out_dir: str | Path, problem: HeatProblem) -> dict:
         c = {"rows": len(df),
              "in_domain": bool(((x >= problem.x_min) & (x <= problem.x_max)
                                 & (t >= problem.t_min) & (t <= problem.t_max)).all())}
-        if kind in ("collocation", "test"):
+        if kind in ("collocation", "test", "val", "data"):
             c["interior"] = bool(((x > problem.x_min) & (x < problem.x_max) & (t > problem.t_min)).all())
         if "T_target" in df:
             ref = problem.initial_condition(x) if kind == "ic" else problem.exact(x, t)
-            c["max_label_error"] = float(np.max(np.abs(df["T_target"].to_numpy() - ref)))
+            c["max_label_error"] = float(np.max(np.abs(df["T_target"].to_numpy() - ref)))  # = noise for data
         if kind == "grid":
             c["max_abs_residual_exact"] = float(np.max(np.abs(problem.exact_residual(x, t))))
         out[kind] = c

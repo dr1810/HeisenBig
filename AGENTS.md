@@ -56,9 +56,11 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   coefficients.py      ← nuclear-data uncertainty of the Doppler and void coefficients (balance FOM)
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
   pinn/                ← side project: fusion heat-transport PINN (physics, sampling, Spark/Parquet
-                         datasets, plots; `python -m heisenbig.pinn.generate [--quick]`)
+                         datasets, plots; `python -m heisenbig.pinn.generate [--quick]`; model.py,
+                         train.py, experiment.py: `python -m heisenbig.pinn.experiment` baseline vs PINN)
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline),
-                         test_covariance.py (MF=33 prior), test_pinn_physics.py (PINN physics/data)
+                         test_covariance.py (MF=33 prior), test_pinn_physics.py (PINN physics/data),
+                         test_pinn_training.py (PINN model/training)
 docs/                  ← longer notes: bigdata_architecture.md (distribution design, lessons learned),
                          endf_vs_point2025.md (lab notes), experiments_report.md
                          (report/slide-ready summary of all experiments), figures/ (PNGs it embeds)
@@ -518,3 +520,17 @@ Decisions (fusion PINN side project, phase 1, branch `feat/fusion-pinn`, 2026-12
   - Seeds per (kind, chunk) via `SeedSequence(seed, spawn_key=...)`, so Spark output equals NumPy output.
 - **Spark is optional**: `--engine auto` falls back to NumPy without PySpark/Java and records why
   in `metadata.json`. No new dependencies.
+
+Decisions (fusion PINN side project, phase 2, branch `feat/fusion-pinn`, 2026-12-14):
+- **New splits**: `train/data` (256 sparse labelled interior points, optional noise and t window) and
+  `val/val` (model selection). `eval/` is read only after training.
+- **Model**: 4 × 64 tanh MLP, Xavier-normal, inputs mapped to [−1, 1].
+  - Loss: λ_pde·r² + λ_ic + λ_bc + λ_data, with derivatives from autograd.
+  - Baseline: same everything with λ_pde = 0 (same seed, so identical initial weights).
+- **Training**: Adam with a cosine lr schedule, grad clip 1.0.
+  - NaN/inf raises `NonFiniteError`.
+  - `best.pt` is chosen by val rel. L2. `--max-minutes` marks unfinished runs as `stopped_early`.
+- **Result** (3,000 epochs, CPU float32, one seed):
+  - Grid rel. L2: baseline 1.0e-3 vs PINN 6.5e-5. Residual RMS: 2.0e-2 vs 3.4e-4.
+  - With data only for t ≤ 0.5: baseline 0.48 (wrong sign at t = 1) vs PINN 4.9e-5.
+  - The PINN costs ~3× the training time. Details: docs/fusion_pinn.md §7.

@@ -30,6 +30,10 @@ def main(argv=None) -> dict:
     ap.add_argument("--n-ic", type=int)
     ap.add_argument("--n-bc", type=int)
     ap.add_argument("--n-test", type=int)
+    ap.add_argument("--n-data", type=int, help="sparse labelled interior points")
+    ap.add_argument("--n-val", type=int)
+    ap.add_argument("--data-noise", type=float, help="Gaussian noise std on the data labels")
+    ap.add_argument("--data-t-max", type=float, help="observations only for t <= this")
     ap.add_argument("--grid-nx", type=int)
     ap.add_argument("--grid-nt", type=int)
     ap.add_argument("--chunk-size", type=int)
@@ -39,6 +43,7 @@ def main(argv=None) -> dict:
 
     overrides = {k: v for k, v in dict(
         n_collocation=a.n_collocation, n_ic=a.n_ic, n_bc=a.n_bc, n_test=a.n_test,
+        n_data=a.n_data, n_val=a.n_val, data_noise=a.data_noise, data_t_max=a.data_t_max,
         grid_nx=a.grid_nx, grid_nt=a.grid_nt, chunk_size=a.chunk_size).items() if v is not None}
     overrides.update(seed=a.seed, method=a.method)
     cfg = PointConfig.quick(**overrides) if a.quick else PointConfig(**overrides)
@@ -48,7 +53,7 @@ def main(argv=None) -> dict:
     meta = data.generate(cfg, problem, out, engine=a.engine)
     if not a.no_figures:
         viz.plot_exact_field(problem, out / "figures/exact_field.png")
-        frames = {k: data.load(out, k) for k in ("collocation", "ic", "bc", "test")}
+        frames = {k: data.load(out, k) for k in ("collocation", "ic", "bc", "data", "test")}
         viz.plot_points(frames, problem, out / "figures/points.png")
     print(json.dumps({k: meta[k] for k in ("engine", "engine_note", "counts", "seconds", "checks")}, indent=2))
     print(f"wrote {out}")

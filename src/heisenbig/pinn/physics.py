@@ -108,22 +108,40 @@ class HeatProblem:
         T_xx = (T(x + h, t) - 2 * T(x, t) + T(x - h, t)) / h ** 2
         return self.residual(T_t, T_xx, x, t)
 
-    def torch_residual(self, model, x, t):
-        """Autograd residual of a torch callable ``model(x, t) -> T`` (used by the PINN phase).
+    def torch_source(self, x, t):
+        """S(x, t) for torch tensors (same formula as :meth:`source`)."""
+        import torch
+
+        return (self.chi * torch.pi ** 2 - 1.0) * torch.exp(-t) * torch.sin(torch.pi * x)
+
+    def torch_residual(self, model, x, t, create_graph: bool = True):
+        """Autograd residual r = T_t - chi T_xx - S of a torch callable ``model(x, t) -> T``.
 
         ``x`` and ``t`` are column tensors; they are cloned with ``requires_grad``.
         """
-        import torch
+        d = torch_derivatives(model, x, t, create_graph=create_graph)
+        r = d["T_t"] - self.chi * d["T_xx"] - self.torch_source(d["x"], d["t"])
+        return r if create_graph else r.detach()
 
-        x = x.detach().clone().requires_grad_(True)
-        t = t.detach().clone().requires_grad_(True)
-        T = model(x, t)
-        ones = torch.ones_like(T)
-        T_t = torch.autograd.grad(T, t, ones, create_graph=True)[0]
-        T_x = torch.autograd.grad(T, x, ones, create_graph=True)[0]
-        T_xx = torch.autograd.grad(T_x, x, torch.ones_like(T_x), create_graph=True)[0]
-        S = (self.chi * torch.pi ** 2 - 1.0) * torch.exp(-t) * torch.sin(torch.pi * x)
-        return T_t - self.chi * T_xx - S
+
+def torch_derivatives(model, x, t, create_graph: bool = True) -> dict:
+    """T, T_t, T_x, T_xx of ``model(x, t)`` by automatic differentiation.
+
+    ``create_graph=True`` keeps the graph so a loss built from the derivatives can be
+    back-propagated (training); evaluation can pass False to save memory. The second derivative
+    always needs the graph of T_x, so that one is built either way.
+    """
+    import torch
+
+    x = x.detach().clone().requires_grad_(True)
+    t = t.detach().clone().requires_grad_(True)
+    T = model(x, t)
+    ones = torch.ones_like(T)
+    T_t, T_x = torch.autograd.grad(T, (t, x), ones, create_graph=True)
+    T_xx = torch.autograd.grad(T_x, x, torch.ones_like(T_x), create_graph=create_graph)[0]
+    if not create_graph:
+        T, T_t, T_x = T.detach(), T_t.detach(), T_x.detach()
+    return {"x": x, "t": t, "T": T, "T_t": T_t, "T_x": T_x, "T_xx": T_xx}
 
 
 def _as_arrays(x, t):
