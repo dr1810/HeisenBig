@@ -55,11 +55,14 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   multitemp.py         ← scale-up: several POINT2025 temperatures in one run, Doppler coefficient
   coefficients.py      ← nuclear-data uncertainty of the Doppler and void coefficients (balance FOM)
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
+  pinn/                ← side project: fusion heat-transport PINN (physics, sampling, Spark/Parquet
+                         datasets, plots; `python -m heisenbig.pinn.generate [--quick]`)
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline),
-                         test_covariance.py (MF=33 prior)
+                         test_covariance.py (MF=33 prior), test_pinn_physics.py (PINN physics/data)
 docs/                  ← longer notes: bigdata_architecture.md (distribution design, lessons learned),
                          endf_vs_point2025.md (lab notes), experiments_report.md
                          (report/slide-ready summary of all experiments), figures/ (PNGs it embeds)
+                         fusion_pinn.md (PINN equations, assumptions, dataset layout)
 data/                  ← git-ignored. raw/, processed/, downloads/
 ```
 
@@ -73,6 +76,7 @@ Data layout (after running the scripts):
 | `data/processed/` | Full pipeline outputs (see `pipeline.py` docstring for the file list) |
 | `data/processed/quick/` | `--quick` run outputs (kept separate so they never overwrite the full run) |
 | `data/processed/point2025-<T>/` | `--source point` run outputs (`quick/` inside for `--quick`) |
+| `data/processed/pinn/<quick\|full>/` | PINN point sets (`train/`, `eval/`, `metadata.json`, `figures/`) |
 
 ---
 
@@ -503,3 +507,14 @@ Decisions (reactivity coefficients, branch `feat/reactivity-coefficients`, 2026-
   - PCA latent: std ratio 1.00–1.01, corr 0.99.
   - FOM choice changes α_D 4× and the sign of α_V: model form ≫ nuclear data.
 
+Decisions (fusion PINN side project, phase 1, branch `feat/fusion-pinn`, 2026-12-13):
+- **Scope**: a separate subpackage `heisenbig.pinn`, not part of the nuclear-data pipeline. It is an
+  educational plasma heat-transport surrogate, not a validated reactor model.
+  - PDE: T_t = χ T_xx + S on [0,1]², Dirichlet T = 0 at x = 0, 1, IC sin(πx).
+  - Manufactured T* = e^{−t} sin(πx), so S = (χπ² − 1) e^{−t} sin(πx). Default χ = 0.1.
+  - Details: docs/fusion_pinn.md.
+- **Data**: train/{collocation, ic, bc} and eval/{grid, test}, as Parquet, all float64.
+  - Collocation points carry no T label; the test points use their own seed stream.
+  - Seeds per (kind, chunk) via `SeedSequence(seed, spawn_key=...)`, so Spark output equals NumPy output.
+- **Spark is optional**: `--engine auto` falls back to NumPy without PySpark/Java and records why
+  in `metadata.json`. No new dependencies.
