@@ -63,6 +63,6 @@ def plot_points(frames: dict, problem: HeatProblem, path: str | Path, max_points
 def _save(fig, path) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=130)
+    fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
     return path
