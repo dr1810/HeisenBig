@@ -213,6 +213,8 @@ per-node throughput would add up, but we would have to measure it.
 ## Other likely questions
 
 ### 16. Why POINT2025 instead of the raw ENDF files?
+*(Seho Kim's POINT2025 study: feat/point2025 and feat/rrr-linear, PRs #4 and #5.)*
+
 **Raw ENDF stores resonances as parameters (MF=2); its MF=3 holds only a smooth background there.**
 For example, U-235 fission in MF=3 is exactly 0 from 1e-5 eV to 2.24 keV. POINT2025 is the same evaluation,
 reconstructed and Doppler-broadened:
@@ -221,6 +223,10 @@ reconstructed and Doppler-broadened:
 
 We bin-average onto the grid because point sampling aliases narrow resonances: a +4.4 % one-group error at
 N = 2,000, against ≤ 0.02 % with bin averages.
+
+The same study found the Jensen bias of log-space compressors and fixed it in two ways:
+- anchored latent Monte Carlo, whose means are within 3e-4 of the original nominal;
+- a resonance-window PCA that stores the exact window mean, giving k∞ 0.997 vs 1.005 at k = 64.
 
 ### 17. What does "92 % reproduced" mean, and where does it fail?
 **For each of 1,682 uncertain 3-group quantities, latent and full-space Monte Carlo agree.** Agreement means

@@ -101,20 +101,22 @@ SCRIPT = [
      "input. On our shared grid that is thirty-five million dimensions, and one dense covariance for a single curve has "
      "four hundred million entries. One-at-a-time sensitivity runs and dense matrix factorisations do not scale to that.",
      "Transition: so what do these data actually look like?"),
-    ("Understanding the dataset", 45,
-     "Our data is ENDF/B-VIII.1, the U.S. evaluated nuclear data library: 558 materials. We keep four reactions per "
-     "material, total, elastic, fission and capture, so 1,758 curves. The plot shows why the data are big: cross "
-     "sections span twelve decades of energy, and in the resonance region they jump by three to four orders of "
-     "magnitude within a few electron-volts. One surprise: the raw ENDF file stores only a smooth background there, "
-     "the orange line, because resonances are kept as parameters. So we switched to POINT2025, the pointwise "
-     "reconstruction of the same evaluation, in blue: thirty-nine times more points, and five temperatures.",
-     "Point at the resonance band in the plot."),
-    ("The Big Data challenge", 45,
-     "On the left is the theoretical scale. A single curve, U-238 capture at zero kelvin, has 1.79 million points; the "
-     "library on one common grid is 35 million dimensions; and a dense covariance for one 20,000-point curve needs "
-     "3.2 gigabytes. In the middle is what we actually processed: 2,790 files and 4.9 gigabytes of text, turned into "
-     "152 million rows and 3 gigabytes of Parquet. The chart shows that the zero-kelvin data alone are half of that. "
-     "Everything ran on one 10-core, 12-gigabyte virtual machine, so distribution mattered for memory as much as speed.",
+    ("Dataset: from sparse ENDF to dense POINT2025", 60,
+     "Our data is ENDF/B-VIII.1, the U.S. evaluated nuclear data library: 558 materials, four reactions each, so 1,758 "
+     "curves. Cross sections span twelve decades of energy and jump by three to four orders of magnitude in the "
+     "resonance region. A key part of the project is Seho's POINT2025 study. Seho found that the raw ENDF file keeps "
+     "only a smooth background there, the orange line, because resonances are stored as parameters: uranium-235 "
+     "fission is exactly zero below 2.2 keV. Seho moved the pipeline to POINT2025, the pointwise reconstruction of "
+     "the same evaluation, in blue: thirty-nine times more points, and a meaningful k-infinity of 1.005 instead of "
+     "0.664. Sampling a grid aliases narrow resonances; exact bin averages keep the integrals within 0.02 percent. "
+     "Spark absorbed the growth: the ETL went from 35 to 50 seconds.",
+     "Credit Seho by name; point at the resonance band, then at the table."),
+    ("The Big Data challenge", 40,
+     "On the left is the theoretical scale. One curve, U-238 capture at zero kelvin, has 1.79 million points; the "
+     "library on one common grid is 35 million dimensions; one dense covariance needs 3.2 gigabytes. In the middle "
+     "is what we processed with Seho's five-temperature run: 2,790 files and 4.9 gigabytes of text, turned into 152 "
+     "million rows. All of it ran on one 10-core, 12-gigabyte machine, so distribution mattered for memory as much "
+     "as for speed.",
      "Stress: theoretical vs processed scale are different numbers."),
     ("End-to-end system architecture", 60,
      "Here is the pipeline we actually built. Solid boxes are implemented and measured; dashed boxes were proposed but "
@@ -125,22 +127,23 @@ SCRIPT = [
      "network for a heat equation that reuses the same Spark and PyTorch stack but never touches the nuclear data. The "
      "dashed row is what we did not do: a multi-node cluster, distributed data-parallel training and a transport solver.",
      "Trace the arrows once from left to right."),
-    ("Distributed storage and Spark ETL", 50,
-     "Why these tools? The work is parallel over files, so stage one runs one Spark task per file. Each task emits one "
-     "record per curve with arrays, and Spark explodes them on the JVM side, which avoids millions of Python objects. "
-     "Parquet gives a typed, columnar table that every later stage re-reads, partitioned by nuclide. HDFS ran as a "
-     "single node in Docker, and the Monte-Carlo results were identical on HDFS and on local disk. Robustness mattered "
-     "too: fifty-three files crashed the parser until we skipped a section we never use. The result is 152 million "
-     "rows in 556 seconds, and 4.4 times faster on 8 cores before file-size skew flattens the curve.",
+    ("Distributed storage and Spark ETL", 45,
+     "Why these tools? The work is parallel over files, so stage one runs one Spark task per file, and each task emits "
+     "one record per curve with arrays that Spark explodes on the JVM side. Parquet gives a typed, columnar table that "
+     "every later stage re-reads, partitioned by nuclide. HDFS ran as a single node in Docker, with identical Monte "
+     "Carlo results on HDFS and local disk. Fifty-three POINT2025 files crashed the parser until Seho skipped a section "
+     "we never use. The result: 152 million rows in 556 seconds, and 4.4 times faster on 8 cores before file-size "
+     "skew flattens the curve.",
      "Point at the plateau in the scaling plot."),
     ("Deep dimensionality reduction", 55,
      "Each curve is a 20,000-dimensional vector of log cross sections. PCA is the linear autoencoder: the encoder "
      "projects onto the top k principal directions and the decoder maps back. Our deep alternative is a masked MLP "
      "autoencoder trained on Ray, whose loss separates where sigma is zero from how large it is. We measure the loss of "
      "information on held-out curves, with relative L2 error and with the flux-weighted average that the reactor sees. "
-     "On the dense data PCA wins: held-out error 0.24 against 0.33, and under a second of training instead of 36 "
-     "minutes. Sixty-four components is a 312-fold compression. The lower plot is the caveat: smooth reconstructions "
-     "lose resonance peaks, so our Monte Carlo is anchored on the original curves.",
+     "On the dense data PCA wins: held-out error 0.24 against 0.33, and under a second instead of 36 minutes. Sixty-four "
+     "components is a 312-fold compression. Seho's dense-data experiments exposed the catch in the lower plot: a "
+     "log-space model returns a geometric mean, so U-238 capture drops from 6.94 to 0.9 barns. The fixes were to "
+     "anchor the Monte Carlo on the original curves, and to store the exact resonance-window mean.",
      "Transition: compression is one half; the other half is physics-informed learning."),
     ("Physics-informed neural network", 65,
      "Our second track is a separate proof of concept: a normalised one-dimensional plasma heat equation, not the "
@@ -171,19 +174,19 @@ SCRIPT = [
      "hundred thousand. On the right, safety quantities: k-infinity moves by about 500 pcm, but the Doppler and void "
      "coefficients move by only 0.8 and 2.1 percent, because their states share the same data errors.",
      "Slow down here; this is the key slide."),
-    ("Scalability and limitations", 60,
+    ("Scalability and limitations", 55,
      "Does it scale? We report only what we measured. For PINN inference, multi-threaded PyTorch on one machine beats "
-     "Spark at every size we tested, up to ten million points. Spark pays about seven seconds to start and half a "
-     "second per job; it overtakes single-threaded code only at ten million points, and inference scales 2.7 times on 8 "
-     "cores. The ETL reached 4.4 times on 8 cores. Everything ran in Spark local mode on one virtual machine: no "
-     "multi-node measurements, and HDFS was a single node. Memory, not CPU, was the real limit; four out-of-memory "
-     "failures each needed a fix. Scientifically, the reactor numbers come from proxy models, and the PINN is an "
-     "educational surrogate with few seeds and unconverged ablation runs.",
+     "Spark at every size up to ten million points. Spark pays about seven seconds to start; it overtakes "
+     "single-threaded code only at ten million points, and inference scales 2.7 times on 8 cores. The ETL reached 4.4 "
+     "times. Everything ran in Spark local mode on one machine, with a single-node HDFS: no multi-node measurements. "
+     "Memory, not CPU, was the real limit. Scientifically, the reactor numbers come from proxy models, and the PINN "
+     "is an educational surrogate with unconverged ablation runs.",
      "Be explicit: no speed-up is claimed beyond the measured ones."),
     ("Conclusion and future work", 30,
      "To conclude: we built a reproducible Spark pipeline from raw evaluated files to uncertainty on safety "
-     "coefficients, showed that a 64-dimensional linear latent space carries 92 percent of the library's uncertainty "
-     "while the deep autoencoder does not, and showed that physics constraints let a network extrapolate. Next: a real "
+     "coefficients on Seho's dense POINT2025 data, showed that a 64-dimensional linear latent space carries 92 percent "
+     "of the library's uncertainty while the deep autoencoder does not, and showed that physics constraints let a "
+     "network extrapolate. Next: a real "
      "cluster, a transport solver and compressing resonance shapes. Thank you; we are happy to take questions.",
      "End on the repository link."),
 ]
@@ -191,11 +194,11 @@ SCRIPT = [
 SOURCES = [  # small reference line per slide
     "",
     "Sources: project proposal (2026); docs/experiments_report.md §9.3, docs/bigdata_architecture.md (M1).",
-    "Sources: NNDC ENDF/B-VIII.1 and POINT2025 (293.6 K); docs/experiments_report.md §2, figure endf_vs_point2025_curves.png.",
+    "POINT2025 dense-data study: Seho Kim (feat/point2025, PR #4). Sources: NNDC; docs/experiments_report.md §2; docs/endf_vs_point2025.md.",
     "Sources: docs/experiments_report.md §9.3 and §12.1; docs/bigdata_architecture.md §2.",
     "Sources: src/heisenbig/{etl,grid,compress,autoencoder,uq,covariance,library_uq}.py; src/heisenbig/pinn/.",
     "Sources: docs/bigdata_architecture.md §2–3; docs/experiments_report.md §12.1 (293.6 K, 558 files, 21 M rows).",
-    "Sources: docs/experiments_report.md §3, §4, §6; held-out split of 352 curves; POINT2025 293.6 K.",
+    "Dense-data compression, bias and window experiments: Seho Kim (PR #4, #5). Sources: docs/experiments_report.md §3–6.",
     "Sources: docs/fusion_pinn_report.md; data/processed/pinn/ablation/extrap_t05 (seed 0, Spark-evaluated 201×101 grid).",
     "Sources: src/heisenbig/covariance.py; docs/experiments_report.md §7 (2,000 paired samples, POINT2025).",
     "Sources: experiments_report.md §9.2, §10, §13.2; data/processed/pinn/runs/*/comparison.json (seed 0, 3,000 epochs).",
@@ -478,27 +481,47 @@ def build():
     footer(s, 2, SOURCES[1])
     notes(s, 1)
 
-    # 3 ── Dataset --------------------------------------------------------------------------------
+    # 3 ── Dataset + POINT2025 study ---------------------------------------------------------------
     s = new()
-    title(s, "The dataset: ENDF/B-VIII.1 neutron cross sections")
-    picture(s, fig("endf_vs_point2025_curves.png"), 0.6, 1.35, 8.3, 3.4, name="Cross-section plot")
-    text(s, 0.6, 4.75, 8.3, 0.35,
-         ["Orange: ENDF MF=3 as distributed (resonances stored as parameters). Blue: POINT2025, resonances reconstructed."],
+    title(s, "The dataset: from sparse ENDF to dense POINT2025")
+    picture(s, fig("endf_vs_point2025_curves.png"), 0.6, 1.3, 7.5, 2.6, name="Cross-section plot")
+    text(s, 0.6, 3.85, 7.5, 0.35,
+         ["Orange: raw ENDF MF=3. Blue: POINT2025, resonances reconstructed and broadened (293.6 K)."],
          size=12, color=GREY)
-    text(s, 0.6, 5.25, 8.3, 1.6, [
-        ("Cross section σ(E), in barns (10⁻²⁴ cm²): the effective target area of a nucleus for one reaction.",
+    text(s, 0.6, 4.3, 7.5, 1.3, [
+        ("σ(E), in barns (10⁻²⁴ cm²): the effective target area of a nucleus for one reaction; MT 1, 2, 18, 102.",
          {"bullet": True}),
-        ("Resonances: σ jumps by 10³–10⁴ within a few eV when E matches a compound-nucleus level.",
+        ("Raw ENDF keeps resonances as parameters (MF=2): U-235 fission in MF=3 is exactly 0 below 2.24 keV.",
          {"bullet": True}),
-        ("Used: MT 1 total, 2 elastic, 18 fission, 102 capture; temperatures 0, 293.6, 600, 900, 1200 K.",
-         {"bullet": True}),
-    ], size=15, space=5)
-    for i, (big, small) in enumerate([
-            ("558", "materials (one evaluated file each)"),
-            ("1,758", "curves: 4 reactions per material"),
-            ("21.0 M", "points at 293.6 K: 39× the raw ENDF MF=3 (0.54 M)"),
-            ("151.8 M", "rows for five temperatures (processed)")]):
-        stat(s, 9.35, 1.35 + i * 1.38, 3.4, big, small)
+    ], size=14, space=5)
+    box(s, 0.6, 5.45, 7.5, 1.1, [
+        ("Bin averages, not point samples", {"bold": True, "color": NAVY, "size": 14, "align": PP_ALIGN.LEFT}),
+        ("U-238 capture one-group error vs a 400 k-point reference: +4.4 % with point sampling at N = 2,000; "
+         "≤ 0.02 % with exact bin averages at every N.", {"size": 13, "align": PP_ALIGN.LEFT}),
+    ], fill=ICE, line=None, anchor=MSO_ANCHOR.MIDDLE)
+    rows = [("558 materials, 1,758 curves", "ENDF MF=3", "POINT2025"),
+            ("points (rows)", "0.54 M", "21.0 M (39×)"),
+            ("max points per curve", "41,080", "273,142"),
+            ("exact zeros on grid", "49.5 %", "0.1 %"),
+            ("grid", "2,000 values", "20,000 bin averages"),
+            ("Spark ETL time", "35 s", "50 s"),
+            ("k∞ (dilute proxy)", "0.664", "1.005"),
+            ("temperatures", "0 K", "0 – 1200 K (5)")]
+    tbl = s.shapes.add_table(len(rows), 3, Inches(8.35), Inches(1.3), Inches(4.4), Inches(0.42 * len(rows))).table
+    tbl.columns[0].width, tbl.columns[1].width, tbl.columns[2].width = Inches(1.75), Inches(1.1), Inches(1.55)
+    for r, row in enumerate(rows):
+        for c, val in enumerate(row):
+            cell = tbl.cell(r, c)
+            cell.fill.solid()
+            cell.fill.fore_color.rgb = NAVY if r == 0 else (ICE if c == 2 else WHITE)
+            cell.margin_left = cell.margin_right = Inches(0.06)
+            cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+            tf = cell.text_frame
+            tf.text = val
+            _run_fmt(tf.paragraphs[0].runs[0], 12 if r == 0 else 13, r == 0 or c == 2, WHITE if r == 0 else INK)
+    text(s, 8.35, 1.45 + 0.42 * len(rows), 4.4, 0.9, [
+        ("POINT2025 study by Seho Kim: dense-data ETL, bin-average gridding, ENDF vs POINT2025 comparison.",
+         {"size": 13, "color": CYAN_D, "bold": True})])
     footer(s, 3, SOURCES[2])
     notes(s, 2)
 
@@ -650,8 +673,8 @@ def build():
     stat(s, 10.4, 3.1, 2.35, "0.24 vs 0.33", "held-out median rel. L2, PCA vs AE (k = 32)")
     stat(s, 7.85, 4.65, 2.35, "< 1 s", "PCA fit vs 36 min Ray AE sweep (41 M params)")
     stat(s, 10.4, 4.65, 2.35, "6.94 → 0.9 b", "U-238 ⟨σc⟩ after log-space reconstruction", color=RED)
-    text(s, 7.85, 6.15, 4.9, 0.7, [("Information loss: rel. L2 on 352 held-out curves + flux-weighted collapse error; "
-                                    "Monte Carlo anchored on the original curves.", {"size": 13})])
+    text(s, 7.85, 6.05, 4.9, 0.85, [("Fixes (Seho's POINT2025 study): anchored latent MC (mean within 3e-4); exact "
+                                     "window mean → k∞ 0.997 vs 1.005 at k = 64.", {"size": 13})])
     footer(s, 7, SOURCES[6])
     notes(s, 6)
 
@@ -858,7 +881,7 @@ def build():
     s = new(dark=True)
     title(s, "Conclusion and future work", dark=True)
     cols = [("Contributions", [
-        "Reproducible Spark pipeline: 2,790 files → 152 M rows → UQ of safety coefficients",
+        "Spark pipeline on Seho's dense POINT2025 data: 2,790 files → 152 M rows → UQ of safety coefficients",
         "A 64-dim PCA latent space carries 92\u00a0% of the library's evaluated uncertainty; the deep AE 29\u00a0%",
         "PINN: physics loss gives 15× accuracy and correct extrapolation"]),
         ("Remaining limitations", [
@@ -891,6 +914,9 @@ def write_script_md():
            f"Deck: `presentation/Final_Project_Presentation.pptx` · {len(SCRIPT)} slides · "
            f"{total} s total · {words} spoken words (≈ {words / (total / 60):.0f} words per minute).", "",
            "Generated by `presentation/generate_presentation.py` from the same text as the speaker notes.", "",
+           "**Credit.** The dense POINT2025 work is by Seho Kim: reading POINT2025, bin-average gridding, the "
+           "ENDF vs POINT2025 comparison, the Jensen-bias, anchoring and resonance-window experiments, and the "
+           "five-temperature scale-up (feat/point2025, feat/rrr-linear, feat/scale-up). Slides 3, 4, 6, 7 and 12 credit it.", "",
            "**Demonstrated vs proposed.** Everything in this script was implemented and measured in the repository, "
            "except where it says *proposed* or *future work*: multi-node cluster runs, distributed data-parallel "
            "training and a transport-code figure of merit were not done.", "",
