@@ -141,3 +141,16 @@ Deep compression (the MLP autoencoder) is a negative result on this data: linear
 - **With `--source endf`, absolute k∞ is not physical.** ENDF MF=3 holds only a background in the resolved resonance region. U-235 fission and capture are exactly zero below 2.24 keV, so thermal fission is missing entirely. Use `--source point` for the resonances.
 - **ν̄** is read from ENDF MF=1/MT=452 for U-235 and U-238. The constants 2.43 and 2.8 are only used if that read fails; they are not used in the current runs.
 - **The flux spectrum is an analytic shape**, not a transport solution. Details and the decisions log are in [AGENTS.md](AGENTS.md) §8.
+
+## Side project: fusion heat-transport PINN
+
+`src/heisenbig/pinn/` holds a physics-informed neural network study of a normalised 1-D plasma
+heat-transport surrogate with a manufactured exact solution (educational, not a validated reactor
+model). Phase 1 provides the physics, reproducible Spark/NumPy point sets in Parquet and plots:
+
+```bash
+docker compose exec dev python -m heisenbig.pinn.generate --quick
+docker compose exec dev pytest -q tests/test_pinn_physics.py
+```
+
+Equations, assumptions and the dataset layout: [docs/fusion_pinn.md](docs/fusion_pinn.md).
