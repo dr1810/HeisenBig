@@ -56,9 +56,13 @@ src/heisenbig/         ← importable project code (PYTHONPATH=/workspace/src in
   coefficients.py      ← nuclear-data uncertainty of the Doppler and void coefficients (balance FOM)
   pipeline.py          ← `python -m heisenbig.pipeline [--quick] [--hdfs]` runs stages 1→3
   pinn/                ← side project: fusion heat-transport PINN (physics, sampling, Spark/Parquet
-                         datasets, plots; `python -m heisenbig.pinn.generate [--quick]`)
+                         datasets, plots; `python -m heisenbig.pinn.generate [--quick]`; model.py,
+                         train.py, experiment.py: `python -m heisenbig.pinn.experiment` baseline vs PINN;
+                         distributed.py, bench.py, ablation.py, report.py: Spark evaluation, benchmarks)
 tests/                 ← pytest; test_environment.py (env), test_pipeline.py (pipeline),
-                         test_covariance.py (MF=33 prior), test_pinn_physics.py (PINN physics/data)
+                         test_covariance.py (MF=33 prior), test_pinn_physics.py (PINN physics/data),
+                         test_pinn_training.py (PINN model/training),
+                         test_pinn_distributed.py (Spark evaluation, ablation, report)
 docs/                  ← longer notes: bigdata_architecture.md (distribution design, lessons learned),
                          endf_vs_point2025.md (lab notes), experiments_report.md
                          (report/slide-ready summary of all experiments), figures/ (PNGs it embeds)
@@ -518,3 +522,32 @@ Decisions (fusion PINN side project, phase 1, branch `feat/fusion-pinn`, 2026-12
   - Seeds per (kind, chunk) via `SeedSequence(seed, spawn_key=...)`, so Spark output equals NumPy output.
 - **Spark is optional**: `--engine auto` falls back to NumPy without PySpark/Java and records why
   in `metadata.json`. No new dependencies.
+
+Decisions (fusion PINN side project, phase 2, branch `feat/fusion-pinn`, 2026-12-14):
+- **New splits**: `train/data` (256 sparse labelled interior points, optional noise and t window) and
+  `val/val` (model selection). `eval/` is read only after training.
+- **Model**: 4 × 64 tanh MLP, Xavier-normal, inputs mapped to [−1, 1].
+  - Loss: λ_pde·r² + λ_ic + λ_bc + λ_data, with derivatives from autograd.
+  - Baseline: same everything with λ_pde = 0 (same seed, so identical initial weights).
+- **Training**: Adam with a cosine lr schedule, grad clip 1.0.
+  - NaN/inf raises `NonFiniteError`.
+  - `best.pt` is chosen by val rel. L2. `--max-minutes` marks unfinished runs as `stopped_early`.
+- **Result** (3,000 epochs, CPU float32, one seed):
+  - Grid rel. L2: baseline 1.0e-3 vs PINN 6.5e-5. Residual RMS: 2.0e-2 vs 3.4e-4.
+  - With data only for t ≤ 0.5: baseline 0.48 (wrong sign at t = 1) vs PINN 4.9e-5.
+  - The PINN costs ~3× the training time. Details: docs/fusion_pinn.md §7.
+
+Decisions (fusion PINN side project, phase 3, branch `feat/fusion-pinn`, 2026-12-14):
+- **Spark does inference/evaluation only.** Checkpoint bytes are broadcast and cached per Python worker
+  by SHA-1 (an accumulator counts loads: one per model per worker). `mapInPandas` processes Arrow batches
+  of 65,536 with `torch.set_num_threads(1)`. Metrics are Spark sums; only aggregates reach the driver.
+- **Correctness**: Spark = serial to rel. 1e-6 for 1/3/8 partitions; merged partial sums are
+  partition-independent (1e-9).
+- **Benchmarks** (`bench suite`, a fresh process per config, 10-vCPU VM): multi-threaded PyTorch beats
+  Spark local mode at every size up to 1e7 points. Spark's fixed cost is ~7 s cold and ~0.4 s per job;
+  it beats single-thread serial only at 1e7. Scaling at 1e6 with residual: 2.7× on 8 cores.
+- **Ablation** (λ_pde 0 / 0.1 / 1, 3 seeds, 2,000 epochs, 40-min budget): several PINN runs stopped
+  early and two were interrupted at epoch 450 for the deadline. `ablation finalize` reports
+  matched-epoch (val history) and final-checkpoint tables separately. At epoch 1650/1775 the PINNs are
+  6–7× (whole domain) and 2,000–4,000× (labels t ≤ 0.5) more accurate than data-only; at epoch 450
+  data-only was still ahead on the whole domain. No PINN run converged.

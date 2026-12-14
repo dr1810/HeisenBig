@@ -43,12 +43,15 @@ def plot_points(frames: dict, problem: HeatProblem, path: str | Path, max_points
     style = {"collocation": dict(s=2, c="0.55", label="collocation"),
              "ic": dict(s=8, c="tab:blue", label="initial condition"),
              "bc": dict(s=8, c="tab:red", label="boundary condition"),
+             "data": dict(s=14, c="tab:orange", marker="x", label="labelled data"),
              "test": dict(s=2, c="tab:green", label="test")}
-    for kind in ("collocation", "ic", "bc"):
+    for kind in ("collocation", "ic", "bc", "data"):
+        if kind not in frames:
+            continue
         df = frames[kind].iloc[:max_points]
         ax[0].scatter(df["x"], df["t"], **style[kind])
     ax[0].set(xlabel="x", ylabel="t", title="Training points")
-    ax[0].legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=3, markerscale=3)
+    ax[0].legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=4, markerscale=2)
     df = frames["test"].iloc[:max_points]
     ax[1].scatter(df["x"], df["t"], **style["test"])
     ax[1].set(xlabel="x", title="Evaluation test points (independent stream)")
@@ -60,6 +63,6 @@ def plot_points(frames: dict, problem: HeatProblem, path: str | Path, max_points
 def _save(fig, path) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=130)
+    fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
     return path

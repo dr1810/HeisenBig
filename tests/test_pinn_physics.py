@@ -118,8 +118,23 @@ def test_train_and_eval_are_separated():
     # training collocation carries no exact label; evaluation sets do
     assert "T_exact" not in f["collocation"] and "T_target" not in f["collocation"]
     assert "T_exact" in f["test"] and "T_exact" in f["grid"]
-    train = set(zip(f["collocation"].x, f["collocation"].t))
+    train = set()
+    for k in ("collocation", "data"):
+        train |= set(zip(f[k].x, f[k].t))
     assert not train & set(zip(f["test"].x, f["test"].t))
+    assert not train & set(zip(f["val"].x, f["val"].t))
+    assert not set(zip(f["val"].x, f["val"].t)) & set(zip(f["test"].x, f["test"].t))
+
+
+def test_data_observations_noise_and_time_window():
+    p = HeatProblem()
+    clean = generate_numpy(PointConfig.quick(), p)["data"]
+    np.testing.assert_allclose(clean.T_target, p.exact(clean.x, clean.t), atol=1e-15)
+    early = generate_numpy(PointConfig.quick(data_t_max=0.5), p)["data"]
+    assert early.t.max() <= 0.5 and early.t.min() > 0
+    noisy = generate_numpy(PointConfig.quick(data_noise=0.01), p)["data"]
+    resid = noisy.T_target - p.exact(noisy.x, noisy.t)
+    assert 0.005 < resid.std() < 0.02
 
 
 def test_chunking_does_not_change_first_chunk():
@@ -152,7 +167,8 @@ def test_numpy_dataset_round_trip(tmp_path):
     for kind in KINDS:
         got = data.load(tmp_path, kind)
         pd.testing.assert_frame_equal(got, ref[kind], check_dtype=False)
-    assert set(data.load_split(tmp_path, "train")) == {"collocation", "ic", "bc"}
+    assert set(data.load_split(tmp_path, "train")) == {"collocation", "ic", "bc", "data"}
+    assert set(data.load_split(tmp_path, "val")) == {"val"}
     assert set(data.load_split(tmp_path, "eval")) == {"grid", "test"}
 
 

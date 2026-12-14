@@ -144,13 +144,25 @@ Deep compression (the MLP autoencoder) is a negative result on this data: linear
 
 ## Side project: fusion heat-transport PINN
 
-`src/heisenbig/pinn/` holds a physics-informed neural network study of a normalised 1-D plasma
-heat-transport surrogate with a manufactured exact solution (educational, not a validated reactor
-model). Phase 1 provides the physics, reproducible Spark/NumPy point sets in Parquet and plots:
+`src/heisenbig/pinn/` holds a physics-informed neural network (PINN) for a normalised 1-D plasma
+heat-transport surrogate with a manufactured exact solution. It is an educational surrogate, not
+a validated fusion-plasma model. The project includes:
+- Spark-generated Parquet datasets;
+- PyTorch training of a PINN and a matched data-only baseline;
+- an ablation over the physics weight with several seeds;
+- Spark distributed evaluation with per-worker model caching;
+- serial-vs-Spark scalability benchmarks.
 
 ```bash
-docker compose exec dev python -m heisenbig.pinn.generate --quick
-docker compose exec dev pytest -q tests/test_pinn_physics.py
+bash scripts/run_pinn.sh smoke     # every step at toy size, ~5 min
+docker compose exec dev pytest -q tests/test_pinn_physics.py tests/test_pinn_training.py tests/test_pinn_distributed.py
 ```
 
-Equations, assumptions and the dataset layout: [docs/fusion_pinn.md](docs/fusion_pinn.md).
+- README with all commands: [src/heisenbig/pinn/README.md](src/heisenbig/pinn/README.md)
+- Technical report: [docs/fusion_pinn_report.md](docs/fusion_pinn_report.md)
+- Lab notes: [docs/fusion_pinn.md](docs/fusion_pinn.md)
+
+## Final presentation
+
+`docs/presentation/HeisenBig_final_presentation.pptx` (12 slides, ~10 min, editable, speaker notes);
+script: `docs/presentation/presentation_script.md`.
