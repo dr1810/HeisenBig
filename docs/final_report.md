@@ -8,7 +8,9 @@ date: "December 2026"
 # HeisenBig: Higher-Dimensionality Uncertainty Quantification in Nuclear Reactor Physics
 
 *NYU CS-GY 6513 Big Data, Fall 2026 — Final Project Report.*
-*Team: Dharun Ramesh, Seho Kim. Repository: `github.com/dr1810/HeisenBig`.*
+*Team: Dharun Ramesh, Seho Kim.*
+
+**GitHub repository: <https://github.com/dr1810/HeisenBig>**
 
 ## Abstract
 
