@@ -164,5 +164,6 @@ docker compose exec dev pytest -q tests/test_pinn_physics.py tests/test_pinn_tra
 
 ## Final presentation
 
-`docs/presentation/HeisenBig_final_presentation.pptx` (12 slides, ~10 min, editable, speaker notes);
-script: `docs/presentation/presentation_script.md`.
+[`presentation/`](presentation/README.md): `Final_Project_Presentation.pptx` (12 editable slides, 10 min,
+speaker notes) and its PDF, `Speaker_Script.md`, `Q_and_A_Preparation.md`, and `generate_presentation.py`, which
+rebuilds the deck. The shorter phase-4 deck remains in `docs/presentation/`.
