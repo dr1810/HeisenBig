@@ -514,8 +514,8 @@ New format support was needed for the library:
 
 | Reproduced [%] | train curves | held-out curves |
 |---|---|---|
-| PCA (training split) | 92.6 | 92.2 |
-| AE | 26.1 | 29.5 |
+| PCA (training split) | 92.2 | 92.6 |
+| AE | 29.5 | 26.1 |
 
 ![pass](figures/library_pass.png)
 
