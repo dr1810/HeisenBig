@@ -10,7 +10,16 @@ date: "December 2026"
 *NYU CS-GY 6513 Big Data, Fall 2026 — Final Project Report.*
 *Team: Dharun Ramesh, Seho Kim.*
 
-**GitHub repository: <https://github.com/dr1810/HeisenBig>**
+> **The complete project is on GitHub: <https://github.com/dr1810/HeisenBig>**
+>
+> The repository contains:
+> - all source code (`src/heisenbig/`), tests, notebooks and scripts;
+> - the Docker environment;
+> - this report and the detailed reports in `docs/`;
+> - the final presentation in `docs/presentation/`.
+>
+> The raw nuclear data are not committed. They are downloaded by the scripts in `scripts/`
+> (see Section 12).
 
 ## Abstract
 
